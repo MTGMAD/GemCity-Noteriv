@@ -5,6 +5,7 @@ import {
   SettingsStore,
   StyleManager,
   VaultAdapter,
+  clearToasts,
   getErrorMessage,
 } from './core';
 import { GemAiModule } from './modules/ai';
@@ -41,7 +42,7 @@ function updateStatusBar(ctx: PluginContext): void {
       const summary = statuses
         .map((m) => `${m.name}: ${m.enabled && m.loaded ? 'Active' : 'Disabled'}`)
         .join(' | ');
-      ctx.api.ui.showNotice(`GemCity — ${summary}`, 4500);
+      ctx.notify(`GemCity — ${summary}`, 4500);
     },
   });
 }
@@ -71,7 +72,7 @@ export async function onLoad(api: PluginAPI): Promise<void> {
     await settings.load();
   } catch (error: unknown) {
     console.error('GemCity: failed to load settings, using defaults:', error);
-    api.ui.showNotice(`GemCity: Could not read saved settings (${getErrorMessage(error)})`, 5000);
+    ctx.notify(`GemCity: Could not read saved settings (${getErrorMessage(error)})`, 5000);
   }
 
   // Register Settings Tab
@@ -113,6 +114,7 @@ export async function onUnload(): Promise<void> {
   current.ctx.api.ui.removeSettingsTab(SETTINGS_TAB_ID);
   current.ctx.api.ui.removeStatusBarItem(STATUS_BAR_ID);
   current.ctx.events.clear();
+  clearToasts();
   current.styles.remove();
 
   console.debug('GemCity for Noteriv unloaded.');

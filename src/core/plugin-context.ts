@@ -1,6 +1,7 @@
 import type { ActivePlayback, PluginAPI } from '../types';
 import type { EventBus } from './event-bus';
 import type { ModuleManager } from './module-manager';
+import { showToast } from './notice';
 import type { SettingsStore } from './settings-store';
 import type { VaultAdapter } from './vault-adapter';
 
@@ -15,6 +16,10 @@ export class PluginContext {
     readonly events: EventBus,
     readonly modules: ModuleManager
   ) {}
+
+  notify(message: string, durationMs = 3500): void {
+    showToast(this.api, message, durationMs);
+  }
 
   get activePlayback(): ActivePlayback | null {
     return this.currentPlayback;

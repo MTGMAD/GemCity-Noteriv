@@ -12,10 +12,14 @@ function setupDom() {
   global.document = dom.window.document;
   global.HTMLElement = dom.window.HTMLElement;
   global.HTMLStyleElement = dom.window.HTMLStyleElement;
+  global.HTMLAudioElement = dom.window.HTMLAudioElement;
   global.HTMLInputElement = dom.window.HTMLInputElement;
   global.HTMLSelectElement = dom.window.HTMLSelectElement;
   global.HTMLButtonElement = dom.window.HTMLButtonElement;
+  global.MutationObserver = dom.window.MutationObserver;
+  global.Audio = dom.window.Audio;
   global.Event = dom.window.Event;
+  global.MouseEvent = dom.window.MouseEvent;
   global.KeyboardEvent = dom.window.KeyboardEvent;
   return dom;
 }

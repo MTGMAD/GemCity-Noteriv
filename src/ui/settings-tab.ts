@@ -20,7 +20,7 @@ const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
   { id: 'prompts', label: 'Prompt library' },
 ];
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 
 /** Renders GemCity's tabbed settings view inside Noteriv's Settings tab container. */
 export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): () => void {
@@ -156,7 +156,7 @@ function renderGeneralSection(
       `Toggle ${mod.name}`,
       asyncHandler(async (checked: boolean) => {
         await ctx.modules.setEnabled(mod.id as ModuleId, checked);
-        ctx.api.ui.showNotice(`${mod.name} ${checked ? 'enabled' : 'disabled'}.`, 2500);
+        ctx.notify(`${mod.name} ${checked ? 'enabled' : 'disabled'}.`, 2500);
       })
     );
 

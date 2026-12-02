@@ -81,11 +81,20 @@ async function runTests() {
     await plugin.onUnload();
   });
 
-  await test('gemplayer code block processor renders cleanly', async () => {
+  await test('gemplayer code block processor renders player and status toast works', async () => {
     setupDom();
-    const { api, state } = createMockNoterivApi();
+    const fakeAudioDataUrl = 'data:audio/mpeg;base64,SUQzAwAAAAA=';
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/sample.mp3': fakeAudioDataUrl,
+    });
     const plugin = loadBuiltPlugin();
     await plugin.onLoad(api);
+
+    // Status bar click renders toast notice
+    state.statusBarItems.get('status').onClick();
+    const toast = document.querySelector('.gc-toast');
+    assert.ok(toast, 'Clicking status bar should show a toast notice');
+    assert.ok(toast.textContent.includes('GemAudio Player: Active'));
 
     const processor = state.codeBlockProcessors.get('gemplayer');
     const el = document.createElement('div');
@@ -95,10 +104,12 @@ async function runTests() {
       sourcePath: 'Note.md',
     });
 
-    assert.ok(el.textContent.includes('GemAudio Player'));
-    assert.ok(el.textContent.includes('GemCity/Audio/sample.mp3'));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(el.classList.contains('gc-player'), 'Container should mount GemPlayer');
+    assert.ok(el.textContent.includes('sample.mp3'));
 
     await plugin.onUnload();
+    assert.equal(document.getElementById('gemcity-toast-container'), null, 'Toasts cleared on unload');
   });
 
   const failed = results.filter((r) => !r.ok).length;
