@@ -193,10 +193,10 @@ async function runTests() {
     await plugin.onUnload();
   });
 
-  await test('startup creates GemCity/Chats, GemCity/Audio, GemCity/Prompts and Download uses Save As dialog', async () => {
+  await test('startup creates GemCity/Chats, GemCity/Audio, GemCity/Prompts and Download uses Save As + WebDAV fallback', async () => {
     setupDom();
     const createdDirs = [];
-    const copiedFiles = [];
+    const writtenBinary = [];
     let dialogDefaultPath = null;
 
     global.window.electronAPI = {
@@ -206,10 +206,12 @@ async function runTests() {
       },
       saveFileDialog: async (defaultPath) => {
         dialogDefaultPath = defaultPath;
-        return '/home/user/Music/my-exported-copy';
+        return '/run/user/1000/gvfs/dav/my-exported-copy.mp3';
       },
-      copyFile: async (src, dest) => {
-        copiedFiles.push({ src, dest });
+      // Simulate WebDAV/GVFS where fs::copy returns false
+      copyFile: async () => false,
+      writeBinaryFile: async (filePath, base64) => {
+        writtenBinary.push({ filePath, base64 });
         return true;
       },
     };
@@ -239,9 +241,9 @@ async function runTests() {
     await flush();
 
     assert.equal(dialogDefaultPath, 'clip.mp3');
-    assert.equal(copiedFiles.length, 1);
-    assert.equal(copiedFiles[0].src, '/mock-vault/GemCity/Audio/clip.mp3');
-    assert.equal(copiedFiles[0].dest, '/home/user/Music/my-exported-copy.mp3');
+    assert.equal(writtenBinary.length, 1, 'Should fall back to writeBinaryFile when copyFile returns false');
+    assert.equal(writtenBinary[0].filePath, '/run/user/1000/gvfs/dav/my-exported-copy.mp3');
+    assert.ok(writtenBinary[0].base64.length > 0);
 
     delete global.window.electronAPI;
     await plugin.onUnload();

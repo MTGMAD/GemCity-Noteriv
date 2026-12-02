@@ -212,9 +212,10 @@ export class VaultAdapter {
   }
 
   /**
-   * Opens the OS native "Save as" window (via Noteriv's saveFileDialog + copyFile) so the user
-   * can choose any folder and filename on their computer.
-   * Returns: `{ status: 'saved', fileName } | { status: 'canceled' } | { status: 'unsupported' }`.
+   * Opens the OS native "Save as" window (via Noteriv's saveFileDialog) so the user can
+   * choose any folder and filename. Preserves the exact granted path (required by Noteriv's
+   * Tauri scope check) and falls back from copyFile to writeBinaryFile for WebDAV/GVFS mounts
+   * where std::fs::copy can fail on metadata/permission copy.
    */
   async saveCopyWithDialog(
     relativePath: string
@@ -223,26 +224,44 @@ export class VaultAdapter {
     const srcAbs = this.toAbsolutePath(clean);
     const bridge = getHostBridge();
 
-    if (!srcAbs || !bridge?.saveFileDialog || !bridge?.copyFile) {
+    if (!srcAbs || !bridge?.saveFileDialog || (!bridge?.copyFile && !bridge?.writeBinaryFile)) {
       return { status: 'unsupported' };
     }
 
     const fileName = clean.split('/').pop() || 'audio.mp3';
-    const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '';
     const lastFolder = loadLastSaveFolder();
     const defaultPath = lastFolder ? `${lastFolder}/${fileName}` : fileName;
 
-    let destPath = await bridge.saveFileDialog(defaultPath);
+    // Must use the exact path returned by saveFileDialog so Noteriv's Tauri scope grant matches.
+    const destPath = await bridge.saveFileDialog(defaultPath);
     if (!destPath) return { status: 'canceled' };
 
-    // Append original extension if user typed a name without one
-    const destName = destPath.replace(/\\/g, '/').split('/').pop() || '';
-    if (ext && !destName.includes('.')) {
-      destPath = `${destPath}${ext}`;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(destPath)) {
+      throw new Error(
+        'Remote URI destinations (such as davs://) are not directly writable by Noteriv. Save to a local or mounted folder instead.'
+      );
     }
 
-    const copied = await bridge.copyFile(srcAbs, destPath);
-    if (!copied) {
+    let ok = false;
+    if (bridge.copyFile) {
+      try {
+        ok = await bridge.copyFile(srcAbs, destPath);
+      } catch {
+        ok = false;
+      }
+    }
+
+    // Fallback: plain fs::write via writeBinaryFile (works on WebDAV/GVFS mounts where fs::copy fails)
+    if (!ok && bridge.writeBinaryFile) {
+      const b64 = await this.readBinaryBase64(clean);
+      if (b64) {
+        const comma = b64.indexOf(',');
+        const rawB64 = b64.startsWith('data:') && comma >= 0 ? b64.slice(comma + 1) : b64;
+        ok = await bridge.writeBinaryFile(destPath, rawB64);
+      }
+    }
+
+    if (!ok) {
       throw new Error(`Could not write copy to "${destPath}".`);
     }
 

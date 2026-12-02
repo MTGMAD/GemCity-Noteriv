@@ -8,10 +8,6 @@ import {
 } from '../../core';
 import type { ActivePlayback, GemsTimingData } from '../../types';
 
-const WARM_UP_SECONDS = 0.3;
-const MIXER_WAIT_MS = 600;
-const FADE_IN_SECONDS = 0.02;
-
 const SPEED_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '0.50', label: '0.50x' },
   { value: '0.75', label: '0.75x' },
@@ -35,9 +31,11 @@ export interface GemPlayerOptions {
 }
 
 /**
- * Rich in-document audio player for Noteriv with waveform visualizer, 0.3s Bluetooth warm-up,
- * speed presets, Web Audio gain boost (50%–300%), ID3/speech metadata, .gems.json synced
- * transcript, rename/move, download copy, and delete with confirmation.
+ * Rich in-document audio player for Noteriv.
+ *
+ * Uses native HTMLAudioElement playback directly so Linux WebKitGTK/GStreamer starts
+ * immediately on first click, never jumps ahead, and changes playbackRate cleanly.
+ * Web Audio GainNode is attached lazily only when volume boost exceeds 100%.
  */
 export class GemPlayer {
   private readonly container: HTMLElement;
@@ -53,7 +51,6 @@ export class GemPlayer {
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
   private gainNode: GainNode | null = null;
-  private analyser: AnalyserNode | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private animFrameId: number | null = null;
 
@@ -68,15 +65,15 @@ export class GemPlayer {
   private speedBtn!: HTMLButtonElement;
   private speedMenu!: HTMLDivElement;
   private currentSpeed = 1.0;
+  private currentGain = 1.0;
   private transcriptEl: HTMLDivElement | null = null;
 
   private transcriptVisible = false;
   private gainOutsideHandler: ((e: MouseEvent) => void) | null = null;
   private speedOutsideHandler: ((e: MouseEvent) => void) | null = null;
-  private startId = 0;
-  private starting = false;
   private activeBridge: ActivePlayback | null = null;
   private destroyed = false;
+  private waveformSeeds: number[] = [];
 
   constructor(options: GemPlayerOptions) {
     this.container = options.container;
@@ -87,6 +84,7 @@ export class GemPlayer {
     this.blobUrlToRevoke = options.blobUrlToRevoke ?? null;
     this.onRenamedCb = options.onRenamed;
     this.onDeletedCb = options.onDeleted;
+    this.waveformSeeds = this.buildWaveformSeeds(this.filePath);
 
     this.audioEl = new Audio();
     if (/^https?:\/\//i.test(options.audioSrc)) {
@@ -107,8 +105,12 @@ export class GemPlayer {
 
   mount(): void {
     this.syncCanvasSize();
+    this.drawWaveform(false);
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.syncCanvasSize());
+      this.resizeObserver = new ResizeObserver(() => {
+        this.syncCanvasSize();
+        this.drawWaveform(!this.audioEl.paused);
+      });
       this.resizeObserver.observe(this.container);
     }
   }
@@ -141,6 +143,8 @@ export class GemPlayer {
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => undefined);
       this.audioCtx = null;
+      this.sourceNode = null;
+      this.gainNode = null;
     }
     if (this.blobUrlToRevoke) {
       try {
@@ -158,8 +162,7 @@ export class GemPlayer {
     this.container.classList.add('gc-player');
     this.container.setAttribute('contenteditable', 'false');
 
-    // Prevent clicks/drags/focus inside GemPlayer from bubbling into CodeMirror Live Preview,
-    // which would otherwise move the cursor onto the ![[...]] line and collapse the widget.
+    // Prevent clicks/drags/focus inside GemPlayer from bubbling into CodeMirror Live Preview.
     for (const evtName of [
       'mousedown',
       'mouseup',
@@ -225,11 +228,19 @@ export class GemPlayer {
       this.container.append(detailsEl);
     }
 
-    // Waveform canvas
+    // Waveform canvas (click to seek)
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'gc-player-canvas';
     this.canvas.width = 600;
     this.canvas.height = 32;
+    this.canvas.addEventListener('click', (e) => {
+      const dur = this.audioEl.duration || 0;
+      if (!dur || !Number.isFinite(dur)) return;
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      this.seekTo(ratio * dur);
+    });
     this.container.append(this.canvas);
 
     // Seek progress bar
@@ -245,10 +256,7 @@ export class GemPlayer {
       const dur = this.audioEl.duration || 0;
       if (!dur || !Number.isFinite(dur)) return;
       const ratio = Number.parseFloat(this.progressBar.value) / 1000;
-      this.audioEl.currentTime = Math.max(0, Math.min(dur, ratio * dur));
-      this.updateTimeDisplay();
-      this.updateProgressVisual(ratio);
-      this.highlightTranscriptChunk();
+      this.seekTo(ratio * dur);
     });
     this.container.append(this.progressBar);
 
@@ -268,7 +276,7 @@ export class GemPlayer {
     const skipBtn = this.makeIconBtn('10s ↻', 'Skip forward 10 seconds', 'gc-player-btn');
     skipBtn.addEventListener('click', () => this.skipForward(10));
 
-    // Custom speed popover (avoids OS-native <select> stealing CodeMirror focus in Live mode)
+    // Custom speed popover
     const speedWrap = document.createElement('div');
     speedWrap.className = 'gc-player-speed-wrap';
 
@@ -375,12 +383,9 @@ export class GemPlayer {
     this.gainSlider.addEventListener('input', () => {
       const pct = Number.parseInt(this.gainSlider.value, 10);
       this.gainReadout.textContent = `${pct}%`;
-      const multiplier = pct / 100;
-      if (this.gainNode && this.audioCtx) {
-        this.gainNode.gain.cancelScheduledValues(this.audioCtx.currentTime);
-        this.gainNode.gain.setValueAtTime(multiplier, this.audioCtx.currentTime);
-      }
+      this.applyGain(pct / 100);
     });
+    this.applyGain(defaultPct / 100, false);
 
     controls.append(
       rewindBtn,
@@ -405,11 +410,8 @@ export class GemPlayer {
         span.dataset.chunkIndex = String(i);
         span.textContent = chunk.text + (i < this.timings.chunks.length - 1 ? ' ' : '');
         span.addEventListener('click', () => {
-          this.audioEl.currentTime = chunk.startTime;
-          this.updateTimeDisplay();
-          this.updateProgressBar();
-          this.highlightTranscriptChunk();
-          if (this.audioEl.paused) void this.start();
+          this.seekTo(chunk.startTime);
+          if (this.audioEl.paused) this.start();
         });
         this.transcriptEl.append(span);
       }
@@ -430,17 +432,19 @@ export class GemPlayer {
     return btn;
   }
 
-  // ── Audio Graph & Playback ───────────────────────────────────────────────
+  // ── Playback & Gain ──────────────────────────────────────────────────────
 
   private wireAudioEvents(): void {
     this.audioEl.addEventListener('loadedmetadata', () => {
       this.updateTimeDisplay();
       this.updateProgressBar();
+      this.drawWaveform(!this.audioEl.paused);
     });
     this.audioEl.addEventListener('timeupdate', () => {
       this.updateTimeDisplay();
       this.updateProgressBar();
       this.highlightTranscriptChunk();
+      if (this.audioEl.paused) this.drawWaveform(false);
     });
     this.audioEl.addEventListener('play', () => {
       this.playBtn.textContent = '⏸';
@@ -452,6 +456,7 @@ export class GemPlayer {
       this.playBtn.textContent = '▶';
       this.playBtn.setAttribute('aria-label', 'Play');
       this.stopVisualizer();
+      this.drawWaveform(false);
       this.ctx.events.emit('playback-changed', this.ctx.activePlayback);
     });
     this.audioEl.addEventListener('ended', () => {
@@ -459,63 +464,68 @@ export class GemPlayer {
     });
   }
 
-  private ensureAudioGraph(): void {
+  /** Lazily attach Web Audio GainNode ONLY when boost > 100% is requested. */
+  private ensureGainGraph(): void {
     if (this.audioCtx || typeof AudioContext === 'undefined') return;
     try {
       this.audioCtx = new AudioContext();
       this.sourceNode = this.audioCtx.createMediaElementSource(this.audioEl);
       this.gainNode = this.audioCtx.createGain();
-      this.gainNode.gain.value = Number.parseInt(this.gainSlider.value, 10) / 100;
-      this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 512;
+      this.gainNode.gain.value = this.currentGain;
       this.sourceNode.connect(this.gainNode);
-      this.gainNode.connect(this.analyser);
-      this.analyser.connect(this.audioCtx.destination);
+      this.gainNode.connect(this.audioCtx.destination);
     } catch {
-      // Fallback gracefully in environments without Web Audio API
       this.audioCtx = null;
+      this.sourceNode = null;
+      this.gainNode = null;
     }
   }
 
-  async start(): Promise<void> {
-    const id = ++this.startId;
-    this.starting = true;
-    this.playBtn.textContent = '⏸';
-    this.playBtn.setAttribute('aria-label', 'Pause');
-
-    this.ensureAudioGraph();
-    const ctx = this.audioCtx;
-    if (ctx) {
-      const giveUp = Date.now() + MIXER_WAIT_MS;
-      if (ctx.state !== 'running') void ctx.resume().catch(() => undefined);
-      const from = ctx.currentTime;
-      while (ctx.currentTime - from < WARM_UP_SECONDS && Date.now() < giveUp && id === this.startId) {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
-      }
+  private applyGain(multiplier: number, allowGraphCreation = true): void {
+    this.currentGain = Math.max(0.5, Math.min(3.0, multiplier));
+    if (this.currentGain <= 1.0 && !this.gainNode) {
+      // Native HTMLAudioElement volume — zero WebKitGTK WebAudio sink overhead
+      this.audioEl.volume = this.currentGain;
+      return;
     }
+    this.audioEl.volume = 1.0;
+    if (allowGraphCreation && !this.gainNode) {
+      this.ensureGainGraph();
+    }
+    if (this.gainNode && this.audioCtx) {
+      if (this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => undefined);
+      }
+      this.gainNode.gain.setValueAtTime(this.currentGain, this.audioCtx.currentTime);
+    }
+  }
 
-    if (id !== this.startId || this.destroyed) return;
-    this.starting = false;
-    this.fadeIn();
-
-    try {
-      await this.audioEl.play();
-    } catch (error: unknown) {
-      if ((error as { name?: string } | null)?.name === 'AbortError') return;
-      this.playBtn.textContent = '▶';
-      this.playBtn.setAttribute('aria-label', 'Play');
-      const name = this.filePath.split('/').pop() || 'audio';
-      this.ctx.notify(`Could not play ${name}: ${getErrorMessage(error)}`, 5000);
+  /**
+   * Starts playback synchronously inside the user gesture so WebKitGTK/GStreamer
+   * never stalls on first click or jumps ahead after a delayed timer.
+   */
+  start(): void {
+    if (this.destroyed) return;
+    if (this.currentGain > 1.0 && !this.gainNode) {
+      this.ensureGainGraph();
+    }
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+    this.audioEl.playbackRate = this.currentSpeed;
+    const promise = this.audioEl.play();
+    if (promise && typeof promise.catch === 'function') {
+      promise.catch((error: unknown) => {
+        if ((error as { name?: string } | null)?.name === 'AbortError') return;
+        this.playBtn.textContent = '▶';
+        this.playBtn.setAttribute('aria-label', 'Play');
+        const name = this.filePath.split('/').pop() || 'audio';
+        this.ctx.notify(`Could not play ${name}: ${getErrorMessage(error)}`, 5000);
+      });
     }
   }
 
   pause(): void {
-    this.startId++;
-    if (this.starting) {
-      this.starting = false;
-      this.playBtn.textContent = '▶';
-      this.playBtn.setAttribute('aria-label', 'Play');
-    }
     this.audioEl.pause();
   }
 
@@ -526,33 +536,29 @@ export class GemPlayer {
   }
 
   togglePlayPause(): void {
-    if (this.audioEl.paused && !this.starting) {
-      void this.start();
+    if (this.audioEl.paused) {
+      this.start();
     } else {
       this.pause();
     }
   }
 
-  skipForward(seconds: number): void {
+  seekTo(seconds: number): void {
     const dur = this.audioEl.duration || 0;
-    this.audioEl.currentTime = dur > 0 ? Math.min(dur, this.audioEl.currentTime + seconds) : this.audioEl.currentTime + seconds;
+    const clamped = dur > 0 && Number.isFinite(dur) ? Math.max(0, Math.min(dur, seconds)) : Math.max(0, seconds);
+    this.audioEl.currentTime = clamped;
     this.updateTimeDisplay();
     this.updateProgressBar();
+    this.highlightTranscriptChunk();
+    this.drawWaveform(!this.audioEl.paused);
+  }
+
+  skipForward(seconds: number): void {
+    this.seekTo(this.audioEl.currentTime + seconds);
   }
 
   skipBackward(seconds: number): void {
-    this.audioEl.currentTime = Math.max(0, this.audioEl.currentTime - seconds);
-    this.updateTimeDisplay();
-    this.updateProgressBar();
-  }
-
-  private fadeIn(): void {
-    if (!this.audioCtx || !this.gainNode) return;
-    const now = this.audioCtx.currentTime;
-    const target = Number.parseInt(this.gainSlider.value, 10) / 100;
-    this.gainNode.gain.cancelScheduledValues(now);
-    this.gainNode.gain.setValueAtTime(0, now);
-    this.gainNode.gain.linearRampToValueAtTime(target, now + FADE_IN_SECONDS);
+    this.seekTo(this.audioEl.currentTime - seconds);
   }
 
   private handleEnded(): void {
@@ -564,6 +570,7 @@ export class GemPlayer {
     this.updateProgressVisual(0);
     this.updateTimeDisplay();
     this.clearTranscriptHighlight();
+    this.drawWaveform(false);
   }
 
   private registerActivePlayback(): void {
@@ -572,7 +579,7 @@ export class GemPlayer {
       type: 'gemplayer',
       label,
       pause: () => this.pause(),
-      resume: () => void this.start(),
+      resume: () => this.start(),
       stop: () => this.stop(),
       skipForward: (s) => this.skipForward(s),
       skipBackward: (s) => this.skipBackward(s),
@@ -590,7 +597,24 @@ export class GemPlayer {
     }
   }
 
-  // ── File Actions ─────────────────────────────────────────────────────────
+  // ── Speed & File Actions ─────────────────────────────────────────────────
+
+  private applySpeed(rate: number, label: string): void {
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    this.currentSpeed = rate;
+    this.audioEl.defaultPlaybackRate = rate;
+    if ('preservesPitch' in this.audioEl) {
+      (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+    }
+    this.audioEl.playbackRate = rate;
+
+    this.speedBtn.textContent = `${label} ▾`;
+    this.speedBtn.dataset.currentSpeed = String(this.currentSpeed);
+    this.speedMenu.querySelectorAll<HTMLButtonElement>('.gc-player-speed-option').forEach((btn) => {
+      const btnRate = Number.parseFloat(btn.dataset.speed ?? '');
+      btn.classList.toggle('is-selected', Math.abs(btnRate - rate) < 0.001);
+    });
+  }
 
   private openRenameModal(): void {
     const modal = new Modal({ title: 'Rename or move audio', width: 460 });
@@ -653,35 +677,6 @@ export class GemPlayer {
     modal.open();
   }
 
-  private applySpeed(rate: number, label: string): void {
-    if (!Number.isFinite(rate) || rate <= 0) return;
-    this.currentSpeed = rate;
-    this.audioEl.defaultPlaybackRate = rate;
-    if ('preservesPitch' in this.audioEl) {
-      (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
-    }
-
-    // On WebKitGTK/GStreamer, changing playbackRate while playing can occasionally stall
-    // the audio graph; pausing/re-applying or resuming the AudioContext keeps it rock-solid.
-    const wasPlaying = !this.audioEl.paused;
-    this.audioEl.playbackRate = rate;
-    if (wasPlaying) {
-      if (this.audioCtx && this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume().catch(() => undefined);
-      }
-      if (this.audioEl.paused) {
-        void this.audioEl.play().catch(() => undefined);
-      }
-    }
-
-    this.speedBtn.textContent = `${label} ▾`;
-    this.speedBtn.dataset.currentSpeed = String(this.currentSpeed);
-    this.speedMenu.querySelectorAll<HTMLButtonElement>('.gc-player-speed-option').forEach((btn) => {
-      const btnRate = Number.parseFloat(btn.dataset.speed ?? '');
-      btn.classList.toggle('is-selected', Math.abs(btnRate - rate) < 0.001);
-    });
-  }
-
   private async downloadCopy(): Promise<void> {
     const fileName = this.filePath.split('/').pop() || 'audio.mp3';
     try {
@@ -698,7 +693,6 @@ export class GemPlayer {
       return;
     }
 
-    // Fallback when running outside Noteriv desktop bridge (e.g. tests)
     const link = document.createElement('a');
     link.href = this.audioEl.src;
     link.download = fileName;
@@ -779,6 +773,21 @@ export class GemPlayer {
     this.progressBar.title = `Seek to ${this.formatTime(ratio * dur)} / ${this.formatTime(dur)}`;
   }
 
+  private buildWaveformSeeds(key: string): number[] {
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const seeds: number[] = [];
+    for (let i = 0; i < 96; i++) {
+      hash = Math.imul(hash ^ (i + 1), 16777619);
+      const norm = ((hash >>> 0) % 1000) / 1000;
+      seeds.push(0.22 + norm * 0.68);
+    }
+    return seeds;
+  }
+
   private syncCanvasSize(): void {
     const cssWidth = Math.max(1, this.canvas.clientWidth || 300);
     const cssHeight = Math.max(1, this.canvas.clientHeight || 32);
@@ -791,43 +800,50 @@ export class GemPlayer {
     }
   }
 
+  private drawWaveform(isPlaying: boolean): void {
+    let g: CanvasRenderingContext2D | null = null;
+    try {
+      g = this.canvas.getContext('2d');
+    } catch {
+      return;
+    }
+    if (!g) return;
+
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    g.clearRect(0, 0, w, h);
+
+    const style = getComputedStyle(this.container);
+    const accent = style.getPropertyValue('--accent').trim() || '#89b4fa';
+    const muted = style.getPropertyValue('--border').trim() || '#45475a';
+
+    const barCount = Math.max(16, Math.min(84, Math.floor((this.canvas.clientWidth || 300) / 9)));
+    const step = w / barCount;
+    const barW = Math.max(2, Math.floor(step * 0.65));
+    const dur = this.audioEl.duration || 0;
+    const progress = dur > 0 && Number.isFinite(dur) ? this.audioEl.currentTime / dur : 0;
+    const phase = isPlaying ? this.audioEl.currentTime * 6 : 0;
+
+    for (let i = 0; i < barCount; i++) {
+      const seed = this.waveformSeeds[i % this.waveformSeeds.length];
+      const pulse = isPlaying ? 0.14 * Math.sin(phase + i * 0.7) : 0;
+      const amp = Math.max(0.15, Math.min(0.95, seed + pulse));
+      const barH = Math.max(3, Math.floor(amp * h));
+      const x = Math.floor(i * step + (step - barW) * 0.5);
+      const y = Math.floor((h - barH) * 0.5);
+      g.fillStyle = i / barCount <= progress ? accent : muted;
+      g.fillRect(x, y, barW, barH);
+    }
+  }
+
   private startVisualizer(): void {
     if (this.animFrameId !== null || typeof window.requestAnimationFrame !== 'function') return;
-    const draw = () => {
-      this.animFrameId = window.requestAnimationFrame(draw);
-      if (!this.analyser) return;
+    const tick = () => {
+      this.animFrameId = window.requestAnimationFrame(tick);
       this.syncCanvasSize();
-      const data = new Uint8Array(this.analyser.frequencyBinCount);
-      this.analyser.getByteFrequencyData(data);
-
-      const g = this.canvas.getContext('2d');
-      if (!g) return;
-      const w = this.canvas.width;
-      const h = this.canvas.height;
-      g.clearRect(0, 0, w, h);
-
-      const accent =
-        getComputedStyle(this.container).getPropertyValue('--accent').trim() || '#89b4fa';
-      const barCount = Math.max(12, Math.min(96, Math.floor((this.canvas.clientWidth || 300) / 10)));
-      const step = w / barCount;
-      const barW = Math.max(1, Math.floor(step * 0.8));
-      const activeBins = Math.max(barCount, Math.floor(data.length * 0.35));
-      const sampleStep = Math.max(1, Math.floor(activeBins / barCount));
-      const minBarH = Math.max(1, Math.floor(h * 0.08));
-
-      g.fillStyle = accent;
-      for (let i = 0; i < barCount; i++) {
-        let sum = 0;
-        const start = i * sampleStep;
-        const end = Math.min(activeBins, start + sampleStep);
-        for (let j = start; j < end; j++) sum += data[j];
-        const avg = end > start ? sum / (end - start) : 0;
-        const barH = Math.max(minBarH, (avg / 255) * h);
-        const x = Math.floor(i * step + (step - barW) * 0.5);
-        g.fillRect(x, h - barH, barW, barH);
-      }
+      this.drawWaveform(true);
     };
-    draw();
+    tick();
   }
 
   private stopVisualizer(): void {
@@ -835,8 +851,6 @@ export class GemPlayer {
       window.cancelAnimationFrame(this.animFrameId);
       this.animFrameId = null;
     }
-    const g = this.canvas.getContext('2d');
-    if (g) g.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
 
   private updateTranscriptVisibility(): void {
