@@ -75,6 +75,10 @@ export async function onLoad(api: PluginAPI): Promise<void> {
     ctx.notify(`GemCity: Could not read saved settings (${getErrorMessage(error)})`, 5000);
   }
 
+  // Ensure default GemCity vault folder structure exists (Chats, Audio, Prompts)
+  const s = settings.get();
+  await vault.ensureFolders([s.chatSaveFolder, s.audioSaveFolder, s.promptSaveFolder]);
+
   // Register Settings Tab
   api.ui.addSettingsTab({
     id: SETTINGS_TAB_ID,

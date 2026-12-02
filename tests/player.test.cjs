@@ -108,12 +108,15 @@ async function runTests() {
     assert.equal(transcript.classList.contains('is-hidden'), false);
     assert.equal(transcript.querySelectorAll('.gc-player-chunk').length, 2);
 
-    // Speed & gain controls exist with valid ranges
-    const speedSelect = el.querySelector('.gc-player-speed');
-    assert.equal(speedSelect.value, '1.0');
-    speedSelect.value = '1.50';
-    speedSelect.dispatchEvent(new Event('change'));
-    assert.equal(speedSelect.value, '1.50');
+    // Custom speed popover changes speed cleanly without native <select>
+    const speedBtn = el.querySelector('.gc-player-speed-btn');
+    assert.ok(speedBtn.textContent.includes('1.0x'));
+    speedBtn.click();
+    const speed125 = el.querySelector('.gc-player-speed-option[data-speed="1.25"]');
+    assert.ok(speed125, '1.25x speed option should exist');
+    speed125.click();
+    assert.ok(speedBtn.textContent.includes('1.25x'), 'Speed button should update to 1.25x');
+    assert.equal(speedBtn.dataset.currentSpeed, '1.25');
 
     const gainSlider = el.querySelector('.gc-player-gain-slider');
     assert.equal(gainSlider.min, '50');
@@ -187,6 +190,60 @@ async function runTests() {
     assert.ok(el.querySelector('.gc-player-deleted'), 'Should show deleted banner immediately');
     assert.ok(el.textContent.includes('temp.mp3 was deleted.'));
 
+    await plugin.onUnload();
+  });
+
+  await test('startup creates GemCity/Chats, GemCity/Audio, GemCity/Prompts and Download uses Save As dialog', async () => {
+    setupDom();
+    const createdDirs = [];
+    const copiedFiles = [];
+    let dialogDefaultPath = null;
+
+    global.window.electronAPI = {
+      createDir: async (dirPath) => {
+        createdDirs.push(dirPath);
+        return true;
+      },
+      saveFileDialog: async (defaultPath) => {
+        dialogDefaultPath = defaultPath;
+        return '/home/user/Music/my-exported-copy';
+      },
+      copyFile: async (src, dest) => {
+        copiedFiles.push({ src, dest });
+        return true;
+      },
+    };
+
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/clip.mp3': buildTestTaggedMp3Base64(),
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Chats'), 'Should create GemCity/Chats');
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Audio'), 'Should create GemCity/Audio');
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Prompts'), 'Should create GemCity/Prompts');
+
+    const el = document.createElement('div');
+    document.body.append(el);
+    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/clip.mp3', el, {
+      source: 'GemCity/Audio/clip.mp3',
+      language: 'gemplayer',
+      sourcePath: 'Note.md',
+    });
+    await flush();
+
+    const dlBtn = el.querySelector('button[aria-label="Save copy as…"]');
+    assert.ok(dlBtn, 'Save copy as button should exist');
+    dlBtn.click();
+    await flush();
+
+    assert.equal(dialogDefaultPath, 'clip.mp3');
+    assert.equal(copiedFiles.length, 1);
+    assert.equal(copiedFiles[0].src, '/mock-vault/GemCity/Audio/clip.mp3');
+    assert.equal(copiedFiles[0].dest, '/home/user/Music/my-exported-copy.mp3');
+
+    delete global.window.electronAPI;
     await plugin.onUnload();
   });
 

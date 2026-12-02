@@ -65,11 +65,14 @@ export class GemPlayer {
   private readAlongBtn!: HTMLButtonElement;
   private gainSlider!: HTMLInputElement;
   private gainReadout!: HTMLSpanElement;
-  private speedSelect!: HTMLSelectElement;
+  private speedBtn!: HTMLButtonElement;
+  private speedMenu!: HTMLDivElement;
+  private currentSpeed = 1.0;
   private transcriptEl: HTMLDivElement | null = null;
 
   private transcriptVisible = false;
   private gainOutsideHandler: ((e: MouseEvent) => void) | null = null;
+  private speedOutsideHandler: ((e: MouseEvent) => void) | null = null;
   private startId = 0;
   private starting = false;
   private activeBridge: ActivePlayback | null = null;
@@ -129,6 +132,7 @@ export class GemPlayer {
     this.stopVisualizer();
     this.unregisterActivePlayback();
     this.stopGainOutsideClick();
+    this.stopSpeedOutsideClick();
 
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -154,9 +158,19 @@ export class GemPlayer {
     this.container.classList.add('gc-player');
     this.container.setAttribute('contenteditable', 'false');
 
-    // Prevent clicks/drags inside GemPlayer from bubbling into CodeMirror Live Preview,
+    // Prevent clicks/drags/focus inside GemPlayer from bubbling into CodeMirror Live Preview,
     // which would otherwise move the cursor onto the ![[...]] line and collapse the widget.
-    for (const evtName of ['mousedown', 'pointerdown', 'click', 'dblclick', 'touchstart'] as const) {
+    for (const evtName of [
+      'mousedown',
+      'mouseup',
+      'pointerdown',
+      'pointerup',
+      'click',
+      'dblclick',
+      'touchstart',
+      'focusin',
+      'keydown',
+    ] as const) {
       this.container.addEventListener(evtName, (e) => e.stopPropagation());
     }
 
@@ -176,8 +190,13 @@ export class GemPlayer {
     const renameBtn = this.makeIconBtn('✎', 'Rename or move', 'gc-player-action-btn');
     renameBtn.addEventListener('click', () => this.openRenameModal());
 
-    const downloadBtn = this.makeIconBtn('⬇', 'Download copy', 'gc-player-action-btn');
-    downloadBtn.addEventListener('click', () => this.downloadCopy());
+    const downloadBtn = this.makeIconBtn('⬇', 'Save copy as…', 'gc-player-action-btn');
+    downloadBtn.addEventListener(
+      'click',
+      asyncHandler(async () => {
+        await this.downloadCopy();
+      })
+    );
 
     const deleteBtn = this.makeIconBtn('🗑', 'Delete audio', 'gc-player-action-btn gc-player-delete-btn');
     deleteBtn.addEventListener(
@@ -249,22 +268,52 @@ export class GemPlayer {
     const skipBtn = this.makeIconBtn('10s ↻', 'Skip forward 10 seconds', 'gc-player-btn');
     skipBtn.addEventListener('click', () => this.skipForward(10));
 
-    // Speed selector
-    this.speedSelect = document.createElement('select');
-    this.speedSelect.className = 'gc-player-speed';
-    this.speedSelect.setAttribute('aria-label', 'Playback speed');
+    // Custom speed popover (avoids OS-native <select> stealing CodeMirror focus in Live mode)
+    const speedWrap = document.createElement('div');
+    speedWrap.className = 'gc-player-speed-wrap';
+
+    this.speedBtn = this.makeIconBtn('1.0x ▾', 'Playback speed', 'gc-player-btn gc-player-speed-btn');
+    this.speedMenu = document.createElement('div');
+    this.speedMenu.className = 'gc-player-speed-menu';
+    this.speedMenu.setAttribute('role', 'menu');
+
+    const setSpeedOpen = (open: boolean) => {
+      speedWrap.classList.toggle('is-open', open);
+      this.stopSpeedOutsideClick();
+      if (!open) return;
+      const handler = (evt: MouseEvent) => {
+        if (!speedWrap.contains(evt.target as Node)) setSpeedOpen(false);
+      };
+      this.container.addEventListener('mousedown', handler);
+      document.addEventListener('mousedown', handler);
+      this.speedOutsideHandler = handler;
+    };
+
     for (const opt of SPEED_OPTIONS) {
-      const el = document.createElement('option');
-      el.value = opt.value;
-      el.textContent = opt.label;
-      if (opt.value === '1.0') el.selected = true;
-      this.speedSelect.append(el);
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'gc-player-speed-option';
+      item.dataset.speed = opt.value;
+      item.textContent = opt.label;
+      if (opt.value === '1.0') item.classList.add('is-selected');
+      item.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        const rate = Number.parseFloat(opt.value);
+        this.applySpeed(rate, opt.label);
+        setSpeedOpen(false);
+      });
+      this.speedMenu.append(item);
     }
-    this.audioEl.playbackRate = 1.0;
-    this.speedSelect.addEventListener('change', () => {
-      const rate = Number.parseFloat(this.speedSelect.value);
-      if (Number.isFinite(rate)) this.audioEl.playbackRate = rate;
+
+    this.speedBtn.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      setSpeedOpen(!speedWrap.classList.contains('is-open'));
     });
+
+    speedWrap.append(this.speedBtn, this.speedMenu);
+    this.applySpeed(1.0, '1.0x');
 
     // Read-along toggle button
     this.readAlongBtn = this.makeIconBtn('📝', 'Toggle transcript', 'gc-player-btn gc-player-transcript-btn');
@@ -338,7 +387,7 @@ export class GemPlayer {
       this.playBtn,
       stopBtn,
       skipBtn,
-      this.speedSelect,
+      speedWrap,
       this.readAlongBtn,
       spacer,
       gainWrap
@@ -604,8 +653,52 @@ export class GemPlayer {
     modal.open();
   }
 
-  private downloadCopy(): void {
+  private applySpeed(rate: number, label: string): void {
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    this.currentSpeed = rate;
+    this.audioEl.defaultPlaybackRate = rate;
+    if ('preservesPitch' in this.audioEl) {
+      (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+    }
+
+    // On WebKitGTK/GStreamer, changing playbackRate while playing can occasionally stall
+    // the audio graph; pausing/re-applying or resuming the AudioContext keeps it rock-solid.
+    const wasPlaying = !this.audioEl.paused;
+    this.audioEl.playbackRate = rate;
+    if (wasPlaying) {
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => undefined);
+      }
+      if (this.audioEl.paused) {
+        void this.audioEl.play().catch(() => undefined);
+      }
+    }
+
+    this.speedBtn.textContent = `${label} ▾`;
+    this.speedBtn.dataset.currentSpeed = String(this.currentSpeed);
+    this.speedMenu.querySelectorAll<HTMLButtonElement>('.gc-player-speed-option').forEach((btn) => {
+      const btnRate = Number.parseFloat(btn.dataset.speed ?? '');
+      btn.classList.toggle('is-selected', Math.abs(btnRate - rate) < 0.001);
+    });
+  }
+
+  private async downloadCopy(): Promise<void> {
     const fileName = this.filePath.split('/').pop() || 'audio.mp3';
+    try {
+      const res = await this.ctx.vault.saveCopyWithDialog(this.filePath);
+      if (res.status === 'saved') {
+        this.ctx.notify(`Saved a copy as ${res.fileName}.`, 3500);
+        return;
+      }
+      if (res.status === 'canceled') {
+        return;
+      }
+    } catch (error: unknown) {
+      this.ctx.notify(`Could not save copy: ${getErrorMessage(error)}`, 6000);
+      return;
+    }
+
+    // Fallback when running outside Noteriv desktop bridge (e.g. tests)
     const link = document.createElement('a');
     link.href = this.audioEl.src;
     link.download = fileName;
@@ -792,5 +885,12 @@ export class GemPlayer {
     this.container.removeEventListener('mousedown', this.gainOutsideHandler);
     document.removeEventListener('mousedown', this.gainOutsideHandler);
     this.gainOutsideHandler = null;
+  }
+
+  private stopSpeedOutsideClick(): void {
+    if (!this.speedOutsideHandler) return;
+    this.container.removeEventListener('mousedown', this.speedOutsideHandler);
+    document.removeEventListener('mousedown', this.speedOutsideHandler);
+    this.speedOutsideHandler = null;
   }
 }

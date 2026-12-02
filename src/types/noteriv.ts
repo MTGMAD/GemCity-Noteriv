@@ -111,7 +111,15 @@ export interface NoterivHostBridge {
   createDir?: (dirPath: string) => Promise<boolean>;
   readBinaryFile?: (filePath: string) => Promise<string | null>;
   writeBinaryFile?: (filePath: string, base64Data: string) => Promise<boolean>;
-  renameFile?: (oldPath: string, newPath: string) => Promise<boolean>;
+  copyFile?: (srcPath: string, destPath: string) => Promise<boolean>;
+  rename?: (oldPath: string, newPath: string) => Promise<boolean>;
+  renameUpdatingLinks?: (
+    vaultPath: string,
+    oldPath: string,
+    newPath: string,
+    openFiles?: string[]
+  ) => Promise<boolean>;
+  saveFileDialog?: (defaultPath?: string) => Promise<string | null>;
   trashFile?: (filePath: string) => Promise<boolean>;
   listAllFiles?: (dirPath: string) => Promise<Array<{ filePath: string; relativePath: string }>>;
 }

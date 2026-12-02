@@ -1,6 +1,8 @@
 import type { NoterivHostBridge, PluginAPI, VaultListEntry } from '../types';
 import { isRecord } from './json';
 
+const LAST_SAVE_FOLDER_KEY = 'gemcity-audio-copy-folder';
+
 /** Normalize vault-relative paths (forward slashes, no leading/trailing slashes). */
 export function normalizeVaultPath(rawPath: string): string {
   return rawPath
@@ -25,8 +27,19 @@ function getHostBridge(): NoterivHostBridge | null {
   if (typeof api.writeBinaryFile === 'function') {
     bridge.writeBinaryFile = api.writeBinaryFile.bind(api) as NoterivHostBridge['writeBinaryFile'];
   }
-  if (typeof api.renameFile === 'function') {
-    bridge.renameFile = api.renameFile.bind(api) as NoterivHostBridge['renameFile'];
+  if (typeof api.copyFile === 'function') {
+    bridge.copyFile = api.copyFile.bind(api) as NoterivHostBridge['copyFile'];
+  }
+  if (typeof api.rename === 'function') {
+    bridge.rename = api.rename.bind(api) as NoterivHostBridge['rename'];
+  }
+  if (typeof api.renameUpdatingLinks === 'function') {
+    bridge.renameUpdatingLinks = api.renameUpdatingLinks.bind(
+      api
+    ) as NoterivHostBridge['renameUpdatingLinks'];
+  }
+  if (typeof api.saveFileDialog === 'function') {
+    bridge.saveFileDialog = api.saveFileDialog.bind(api) as NoterivHostBridge['saveFileDialog'];
   }
   if (typeof api.trashFile === 'function') {
     bridge.trashFile = api.trashFile.bind(api) as NoterivHostBridge['trashFile'];
@@ -37,10 +50,31 @@ function getHostBridge(): NoterivHostBridge | null {
   return bridge;
 }
 
+function loadLastSaveFolder(): string | null {
+  try {
+    const val = window.localStorage?.getItem(LAST_SAVE_FOLDER_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLastSaveFolder(filePath: string): void {
+  try {
+    const normalized = filePath.replace(/\\/g, '/');
+    const idx = normalized.lastIndexOf('/');
+    if (idx > 0) {
+      window.localStorage?.setItem(LAST_SAVE_FOLDER_KEY, normalized.slice(0, idx));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 /**
  * VaultAdapter wraps Noteriv's official api.vault for all standard operations and
- * safely feature-detects optional Noteriv desktop host helpers (e.g., createDir,
- * binary read/write, rename, trash) with graceful fallbacks.
+ * safely feature-detects Noteriv desktop host helpers (createDir, binary read/write,
+ * native Save As dialog, copyFile, renameUpdatingLinks, trashFile) with fallbacks.
  */
 export class VaultAdapter {
   constructor(private readonly api: PluginAPI) {}
@@ -113,6 +147,14 @@ export class VaultAdapter {
     return true;
   }
 
+  async ensureFolders(relativeFolders: string[]): Promise<void> {
+    for (const folder of relativeFolders) {
+      if (folder.trim()) {
+        await this.ensureFolder(folder);
+      }
+    }
+  }
+
   async readBinaryBase64(relativePath: string): Promise<string | null> {
     const clean = normalizeVaultPath(relativePath);
     const bridge = getHostBridge();
@@ -120,7 +162,6 @@ export class VaultAdapter {
     if (bridge?.readBinaryFile && abs) {
       return bridge.readBinaryFile(abs);
     }
-    // Fallback for text-stored data-URLs
     return this.api.vault.read(clean);
   }
 
@@ -144,16 +185,69 @@ export class VaultAdapter {
     const bridge = getHostBridge();
     const oldAbs = this.toAbsolutePath(oldClean);
     const newAbs = this.toAbsolutePath(newClean);
-    if (bridge?.renameFile && oldAbs && newAbs) {
+
+    if (oldAbs && newAbs) {
       const parent = newClean.includes('/') ? newClean.slice(0, newClean.lastIndexOf('/')) : '';
       if (parent) await this.ensureFolder(parent);
-      return bridge.renameFile(oldAbs, newAbs);
+
+      if (bridge?.renameUpdatingLinks && this.api.app.vaultPath) {
+        try {
+          const ok = await bridge.renameUpdatingLinks(this.api.app.vaultPath, oldAbs, newAbs, []);
+          if (ok) return true;
+        } catch {
+          // Fall through to plain rename
+        }
+      }
+      if (bridge?.rename) {
+        return bridge.rename(oldAbs, newAbs);
+      }
     }
-    // Fallback: copy text and delete original
+
+    // Text fallback when running outside desktop bridge
     const content = await this.readText(oldClean);
     if (content === null) return false;
     const wrote = await this.writeText(newClean, content);
     if (!wrote) return false;
     return this.api.vault.delete(oldClean);
+  }
+
+  /**
+   * Opens the OS native "Save as" window (via Noteriv's saveFileDialog + copyFile) so the user
+   * can choose any folder and filename on their computer.
+   * Returns: `{ status: 'saved', fileName } | { status: 'canceled' } | { status: 'unsupported' }`.
+   */
+  async saveCopyWithDialog(
+    relativePath: string
+  ): Promise<{ status: 'saved'; fileName: string } | { status: 'canceled' } | { status: 'unsupported' }> {
+    const clean = normalizeVaultPath(relativePath);
+    const srcAbs = this.toAbsolutePath(clean);
+    const bridge = getHostBridge();
+
+    if (!srcAbs || !bridge?.saveFileDialog || !bridge?.copyFile) {
+      return { status: 'unsupported' };
+    }
+
+    const fileName = clean.split('/').pop() || 'audio.mp3';
+    const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '';
+    const lastFolder = loadLastSaveFolder();
+    const defaultPath = lastFolder ? `${lastFolder}/${fileName}` : fileName;
+
+    let destPath = await bridge.saveFileDialog(defaultPath);
+    if (!destPath) return { status: 'canceled' };
+
+    // Append original extension if user typed a name without one
+    const destName = destPath.replace(/\\/g, '/').split('/').pop() || '';
+    if (ext && !destName.includes('.')) {
+      destPath = `${destPath}${ext}`;
+    }
+
+    const copied = await bridge.copyFile(srcAbs, destPath);
+    if (!copied) {
+      throw new Error(`Could not write copy to "${destPath}".`);
+    }
+
+    rememberLastSaveFolder(destPath);
+    const savedName = destPath.replace(/\\/g, '/').split('/').pop() || fileName;
+    return { status: 'saved', fileName: savedName };
   }
 }
