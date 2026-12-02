@@ -746,3 +746,62 @@
   color: var(--accent, #89b4fa);
   font-weight: 600;
 }
+
+/* ── Portaled Popovers (Speed & Volume — Always On Top) ───────────────────── */
+
+.gc-portal-popover {
+  position: fixed;
+  z-index: 99999;
+  display: flex;
+  border-radius: 8px;
+  background: var(--bg-primary, #1e1e2e);
+  border: 1px solid var(--border, #45475a);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  color: var(--text-primary, #cdd6f4);
+}
+
+.gc-portal-speed {
+  flex-direction: column;
+  min-width: 82px;
+  padding: 4px;
+}
+
+.gc-portal-gain {
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+/* High-contrast follow-along transcript highlight */
+.gc-player-chunk.is-active {
+  background: var(--accent, #89b4fa);
+  color: var(--bg-primary, #1e1e2e);
+  font-weight: 600;
+  border-radius: 3px;
+  padding: 1px 4px;
+}
+
+/* Rename modal row */
+.gc-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gc-rename-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.gc-rename-ext {
+  font-size: 12px;
+  color: var(--text-muted, #6c7086);
+  font-family: monospace;
+  flex-shrink: 0;
+}
+
+.gc-missing-audio-tag {
+  font-size: 11px;
+  color: var(--red, #f38ba8);
+  font-style: italic;
+}

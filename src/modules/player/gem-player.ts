@@ -6,7 +6,8 @@ import {
   normalizeVaultPath,
   type PluginContext,
 } from '../../core';
-import type { ActivePlayback, GemsTimingData } from '../../types';
+import type { ActivePlayback, GemsTimingChunk, GemsTimingData } from '../../types';
+import { expandTimingChunks, removeAudioEmbedFromMarkdown } from './note-embed';
 
 const SPEED_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '0.50', label: '0.50x' },
@@ -30,18 +31,45 @@ export interface GemPlayerOptions {
   onDeleted?: (path: string) => void;
 }
 
+/** Position a fixed portal popup cleanly above (or below) an anchor button, never clipped by editor overflow. */
+function positionPortal(popup: HTMLElement, anchor: HTMLElement, alignRight = false): void {
+  const rect = anchor.getBoundingClientRect();
+  popup.style.position = 'fixed';
+  popup.style.zIndex = '99999';
+  popup.style.visibility = 'hidden';
+  document.body.append(popup);
+
+  const popRect = popup.getBoundingClientRect();
+  const margin = 6;
+
+  let top = rect.top - popRect.height - margin;
+  if (top < margin) {
+    top = rect.bottom + margin;
+  }
+  top = Math.max(margin, Math.min(window.innerHeight - popRect.height - margin, top));
+
+  let left = alignRight ? rect.right - popRect.width : rect.left;
+  left = Math.max(margin, Math.min(window.innerWidth - popRect.width - margin, left));
+
+  popup.style.top = `${Math.round(top)}px`;
+  popup.style.left = `${Math.round(left)}px`;
+  popup.style.visibility = 'visible';
+}
+
 /**
  * Rich in-document audio player for Noteriv.
  *
- * Uses native HTMLAudioElement playback directly so Linux WebKitGTK/GStreamer starts
- * immediately on first click, never jumps ahead, and changes playbackRate cleanly.
- * Web Audio GainNode is attached lazily only when volume boost exceeds 100%.
+ * - Plays directly on HTMLAudioElement for instant WebKitGTK/GStreamer start.
+ * - Cleanly resets GStreamer's playback segment on live speed changes.
+ * - Portals speed & volume popovers onto document.body so they always stay on top.
+ * - Subdivides long .gems.json chunks into sentence/clause segments for true follow-along.
+ * - Uses Noteriv's `md-img-wrapper` class + event guards so Live Preview never collapses on click.
  */
 export class GemPlayer {
   private readonly container: HTMLElement;
   private readonly ctx: PluginContext;
   private readonly audioEl: HTMLAudioElement;
-  private readonly timings: GemsTimingData | null;
+  private readonly segments: GemsTimingChunk[];
   private readonly details: string[];
   private readonly blobUrlToRevoke: string | null;
   private readonly onRenamedCb?: (oldPath: string, newPath: string) => void;
@@ -60,17 +88,17 @@ export class GemPlayer {
   private progressBar!: HTMLInputElement;
   private playBtn!: HTMLButtonElement;
   private readAlongBtn!: HTMLButtonElement;
-  private gainSlider!: HTMLInputElement;
-  private gainReadout!: HTMLSpanElement;
   private speedBtn!: HTMLButtonElement;
-  private speedMenu!: HTMLDivElement;
-  private currentSpeed = 1.0;
-  private currentGain = 1.0;
+  private gainBtn!: HTMLButtonElement;
   private transcriptEl: HTMLDivElement | null = null;
 
+  private currentSpeed = 1.0;
+  private currentGain = 1.0;
   private transcriptVisible = false;
-  private gainOutsideHandler: ((e: MouseEvent) => void) | null = null;
-  private speedOutsideHandler: ((e: MouseEvent) => void) | null = null;
+  private switchingSpeed = false;
+  private lastActiveSegment = -1;
+
+  private activePortal: { el: HTMLElement; cleanup: () => void } | null = null;
   private activeBridge: ActivePlayback | null = null;
   private destroyed = false;
   private waveformSeeds: number[] = [];
@@ -79,16 +107,20 @@ export class GemPlayer {
     this.container = options.container;
     this.ctx = options.ctx;
     this.filePath = normalizeVaultPath(options.filePath);
-    this.timings = options.timings;
+    this.segments = options.timings?.chunks ? expandTimingChunks(options.timings.chunks) : [];
     this.details = options.details;
     this.blobUrlToRevoke = options.blobUrlToRevoke ?? null;
     this.onRenamedCb = options.onRenamed;
     this.onDeletedCb = options.onDeleted;
     this.waveformSeeds = this.buildWaveformSeeds(this.filePath);
+    this.currentGain = Math.max(0.5, Math.min(3.0, this.ctx.settings.get().gemPlayerDefaultGain));
 
     this.audioEl = new Audio();
     if (/^https?:\/\//i.test(options.audioSrc)) {
       this.audioEl.crossOrigin = 'anonymous';
+    }
+    if ('preservesPitch' in this.audioEl) {
+      (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
     }
     this.audioEl.preload = 'metadata';
     this.audioEl.style.display = 'none';
@@ -130,11 +162,10 @@ export class GemPlayer {
     if (this.destroyed) return;
     this.destroyed = true;
 
+    this.closePortal();
     this.pause();
     this.stopVisualizer();
     this.unregisterActivePlayback();
-    this.stopGainOutsideClick();
-    this.stopSpeedOutsideClick();
 
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -159,12 +190,25 @@ export class GemPlayer {
 
   private buildUI(): void {
     this.container.replaceChildren();
-    this.container.classList.add('gc-player');
+    // `md-img-wrapper` tells Noteriv's CodeMirror RenderedMarkdownWidget.ignoreEvent() to
+    // ignore all mousedown events inside the player so clicking anywhere never collapses Live Preview.
+    this.container.classList.add('gc-player', 'md-img-wrapper');
     this.container.setAttribute('contenteditable', 'false');
 
-    // Prevent clicks/drags/focus inside GemPlayer from bubbling into CodeMirror Live Preview.
+    const isInteractiveControl = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return Boolean(target.closest('button, input, select, textarea, a, .gc-player-chunk'));
+    };
+
+    this.container.addEventListener('mousedown', (e) => {
+      e.stopPropagation();
+      // Prevent placing a text caret / focus inside CodeMirror when clicking non-control areas
+      if (!isInteractiveControl(e.target)) {
+        e.preventDefault();
+      }
+    });
+
     for (const evtName of [
-      'mousedown',
       'mouseup',
       'pointerdown',
       'pointerup',
@@ -191,7 +235,12 @@ export class GemPlayer {
     this.filenameEl.title = this.filePath;
 
     const renameBtn = this.makeIconBtn('✎', 'Rename or move', 'gc-player-action-btn');
-    renameBtn.addEventListener('click', () => this.openRenameModal());
+    renameBtn.addEventListener(
+      'click',
+      asyncHandler(async () => {
+        await this.openRenameModal();
+      })
+    );
 
     const downloadBtn = this.makeIconBtn('⬇', 'Save copy as…', 'gc-player-action-btn');
     downloadBtn.addEventListener(
@@ -276,52 +325,14 @@ export class GemPlayer {
     const skipBtn = this.makeIconBtn('10s ↻', 'Skip forward 10 seconds', 'gc-player-btn');
     skipBtn.addEventListener('click', () => this.skipForward(10));
 
-    // Custom speed popover
-    const speedWrap = document.createElement('div');
-    speedWrap.className = 'gc-player-speed-wrap';
-
+    // Portaled speed popover button
     this.speedBtn = this.makeIconBtn('1.0x ▾', 'Playback speed', 'gc-player-btn gc-player-speed-btn');
-    this.speedMenu = document.createElement('div');
-    this.speedMenu.className = 'gc-player-speed-menu';
-    this.speedMenu.setAttribute('role', 'menu');
-
-    const setSpeedOpen = (open: boolean) => {
-      speedWrap.classList.toggle('is-open', open);
-      this.stopSpeedOutsideClick();
-      if (!open) return;
-      const handler = (evt: MouseEvent) => {
-        if (!speedWrap.contains(evt.target as Node)) setSpeedOpen(false);
-      };
-      this.container.addEventListener('mousedown', handler);
-      document.addEventListener('mousedown', handler);
-      this.speedOutsideHandler = handler;
-    };
-
-    for (const opt of SPEED_OPTIONS) {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'gc-player-speed-option';
-      item.dataset.speed = opt.value;
-      item.textContent = opt.label;
-      if (opt.value === '1.0') item.classList.add('is-selected');
-      item.addEventListener('click', (evt) => {
-        evt.preventDefault();
-        evt.stopPropagation();
-        const rate = Number.parseFloat(opt.value);
-        this.applySpeed(rate, opt.label);
-        setSpeedOpen(false);
-      });
-      this.speedMenu.append(item);
-    }
-
+    this.speedBtn.dataset.currentSpeed = '1';
     this.speedBtn.addEventListener('click', (evt) => {
       evt.preventDefault();
       evt.stopPropagation();
-      setSpeedOpen(!speedWrap.classList.contains('is-open'));
+      this.toggleSpeedPortal();
     });
-
-    speedWrap.append(this.speedBtn, this.speedMenu);
-    this.applySpeed(1.0, '1.0x');
 
     // Read-along toggle button
     this.readAlongBtn = this.makeIconBtn('📝', 'Toggle transcript', 'gc-player-btn gc-player-transcript-btn');
@@ -330,87 +341,48 @@ export class GemPlayer {
       this.transcriptVisible = !this.transcriptVisible;
       this.updateTranscriptVisibility();
       this.updateReadAlongBtnState();
+      if (this.transcriptVisible) {
+        this.highlightTranscriptChunk(true);
+      }
     });
 
     const spacer = document.createElement('div');
     spacer.className = 'gc-player-spacer';
 
-    // Volume / gain boost popover (50%–300%)
-    const gainWrap = document.createElement('div');
-    gainWrap.className = 'gc-player-gain-wrap';
-
-    const gainBtn = this.makeIconBtn('🔊', 'Volume boost', 'gc-player-btn');
-    const defaultPct = Math.round(
-      Math.max(0.5, Math.min(3.0, this.ctx.settings.get().gemPlayerDefaultGain)) * 100
-    );
-
-    const gainPopover = document.createElement('div');
-    gainPopover.className = 'gc-player-gain-popover';
-
-    this.gainSlider = document.createElement('input');
-    this.gainSlider.type = 'range';
-    this.gainSlider.min = '50';
-    this.gainSlider.max = '300';
-    this.gainSlider.value = String(defaultPct);
-    this.gainSlider.className = 'gc-player-gain-slider';
-    this.gainSlider.setAttribute('aria-label', 'Volume boost percentage');
-
-    this.gainReadout = document.createElement('span');
-    this.gainReadout.className = 'gc-player-gain-value';
-    this.gainReadout.textContent = `${defaultPct}%`;
-
-    gainPopover.append(this.gainSlider, this.gainReadout);
-    gainWrap.append(gainBtn, gainPopover);
-
-    const setGainOpen = (open: boolean) => {
-      gainWrap.classList.toggle('is-open', open);
-      this.stopGainOutsideClick();
-      if (!open) return;
-      const handler = (evt: MouseEvent) => {
-        if (!gainWrap.contains(evt.target as Node)) setGainOpen(false);
-      };
-      this.container.addEventListener('mousedown', handler);
-      document.addEventListener('mousedown', handler);
-      this.gainOutsideHandler = handler;
-    };
-
-    gainBtn.addEventListener('click', (evt) => {
+    // Portaled volume / gain boost button
+    this.gainBtn = this.makeIconBtn('🔊', 'Volume boost', 'gc-player-btn gc-player-gain-btn');
+    this.gainBtn.addEventListener('click', (evt) => {
       evt.preventDefault();
       evt.stopPropagation();
-      setGainOpen(!gainWrap.classList.contains('is-open'));
+      this.toggleGainPortal();
     });
-
-    this.gainSlider.addEventListener('input', () => {
-      const pct = Number.parseInt(this.gainSlider.value, 10);
-      this.gainReadout.textContent = `${pct}%`;
-      this.applyGain(pct / 100);
-    });
-    this.applyGain(defaultPct / 100, false);
+    this.applyGain(this.currentGain, false);
 
     controls.append(
       rewindBtn,
       this.playBtn,
       stopBtn,
       skipBtn,
-      speedWrap,
+      this.speedBtn,
       this.readAlongBtn,
       spacer,
-      gainWrap
+      this.gainBtn
     );
     this.container.append(controls);
 
-    // Synced transcript strip (if companion .gems.json exists)
-    if (this.timings && this.timings.chunks.length > 0) {
+    // Synced follow-along transcript strip
+    if (this.segments.length > 0) {
       this.transcriptEl = document.createElement('div');
       this.transcriptEl.className = 'gc-player-transcript is-hidden';
-      for (let i = 0; i < this.timings.chunks.length; i++) {
-        const chunk = this.timings.chunks[i];
+      for (let i = 0; i < this.segments.length; i++) {
+        const seg = this.segments[i];
         const span = document.createElement('span');
         span.className = 'gc-player-chunk';
         span.dataset.chunkIndex = String(i);
-        span.textContent = chunk.text + (i < this.timings.chunks.length - 1 ? ' ' : '');
-        span.addEventListener('click', () => {
-          this.seekTo(chunk.startTime);
+        span.textContent = seg.text + (i < this.segments.length - 1 ? ' ' : '');
+        span.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.seekTo(seg.startTime);
           if (this.audioEl.paused) this.start();
         });
         this.transcriptEl.append(span);
@@ -432,7 +404,116 @@ export class GemPlayer {
     return btn;
   }
 
-  // ── Playback & Gain ──────────────────────────────────────────────────────
+  // ── Portaled Popovers (Always on top, outside CodeMirror DOM) ────────────
+
+  private closePortal(): void {
+    if (!this.activePortal) return;
+    this.activePortal.cleanup();
+    this.activePortal.el.remove();
+    this.activePortal = null;
+  }
+
+  private openPortal(portalEl: HTMLElement, anchor: HTMLElement, alignRight = false): void {
+    this.closePortal();
+    positionPortal(portalEl, anchor, alignRight);
+
+    const onOutside = (evt: MouseEvent) => {
+      const target = evt.target as Node | null;
+      if (target && (portalEl.contains(target) || anchor.contains(target))) return;
+      this.closePortal();
+    };
+    const onKey = (evt: KeyboardEvent) => {
+      if (evt.key === 'Escape') this.closePortal();
+    };
+    const onScrollOrResize = () => {
+      if (!anchor.isConnected) {
+        this.closePortal();
+        return;
+      }
+      positionPortal(portalEl, anchor, alignRight);
+    };
+
+    document.addEventListener('mousedown', onOutside, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+
+    this.activePortal = {
+      el: portalEl,
+      cleanup: () => {
+        document.removeEventListener('mousedown', onOutside, true);
+        document.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('scroll', onScrollOrResize, true);
+        window.removeEventListener('resize', onScrollOrResize);
+      },
+    };
+  }
+
+  private toggleSpeedPortal(): void {
+    if (this.activePortal?.el.classList.contains('gc-portal-speed')) {
+      this.closePortal();
+      return;
+    }
+
+    const menu = document.createElement('div');
+    menu.className = 'gc-portal-popover gc-portal-speed';
+    menu.setAttribute('role', 'menu');
+
+    for (const opt of SPEED_OPTIONS) {
+      const rate = Number.parseFloat(opt.value);
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'gc-player-speed-option';
+      item.dataset.speed = opt.value;
+      item.textContent = opt.label;
+      if (Math.abs(rate - this.currentSpeed) < 0.001) {
+        item.classList.add('is-selected');
+      }
+      item.addEventListener('mousedown', (e) => e.stopPropagation());
+      item.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        this.applySpeed(rate, opt.label);
+        this.closePortal();
+      });
+      menu.append(item);
+    }
+
+    this.openPortal(menu, this.speedBtn, false);
+  }
+
+  private toggleGainPortal(): void {
+    if (this.activePortal?.el.classList.contains('gc-portal-gain')) {
+      this.closePortal();
+      return;
+    }
+
+    const popover = document.createElement('div');
+    popover.className = 'gc-portal-popover gc-portal-gain';
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '50';
+    slider.max = '300';
+    slider.value = String(Math.round(this.currentGain * 100));
+    slider.className = 'gc-player-gain-slider';
+    slider.setAttribute('aria-label', 'Volume boost percentage');
+
+    const readout = document.createElement('span');
+    readout.className = 'gc-player-gain-value';
+    readout.textContent = `${Math.round(this.currentGain * 100)}%`;
+
+    slider.addEventListener('input', () => {
+      const pct = Number.parseInt(slider.value, 10);
+      readout.textContent = `${pct}%`;
+      this.applyGain(pct / 100);
+    });
+
+    popover.append(slider, readout);
+    this.openPortal(popover, this.gainBtn, true);
+  }
+
+  // ── Playback, Speed & Gain ───────────────────────────────────────────────
 
   private wireAudioEvents(): void {
     this.audioEl.addEventListener('loadedmetadata', () => {
@@ -443,16 +524,18 @@ export class GemPlayer {
     this.audioEl.addEventListener('timeupdate', () => {
       this.updateTimeDisplay();
       this.updateProgressBar();
-      this.highlightTranscriptChunk();
+      this.highlightTranscriptChunk(false);
       if (this.audioEl.paused) this.drawWaveform(false);
     });
     this.audioEl.addEventListener('play', () => {
+      if (this.switchingSpeed) return;
       this.playBtn.textContent = '⏸';
       this.playBtn.setAttribute('aria-label', 'Pause');
       this.registerActivePlayback();
       this.startVisualizer();
     });
     this.audioEl.addEventListener('pause', () => {
+      if (this.switchingSpeed) return;
       this.playBtn.textContent = '▶';
       this.playBtn.setAttribute('aria-label', 'Play');
       this.stopVisualizer();
@@ -464,7 +547,6 @@ export class GemPlayer {
     });
   }
 
-  /** Lazily attach Web Audio GainNode ONLY when boost > 100% is requested. */
   private ensureGainGraph(): void {
     if (this.audioCtx || typeof AudioContext === 'undefined') return;
     try {
@@ -484,7 +566,6 @@ export class GemPlayer {
   private applyGain(multiplier: number, allowGraphCreation = true): void {
     this.currentGain = Math.max(0.5, Math.min(3.0, multiplier));
     if (this.currentGain <= 1.0 && !this.gainNode) {
-      // Native HTMLAudioElement volume — zero WebKitGTK WebAudio sink overhead
       this.audioEl.volume = this.currentGain;
       return;
     }
@@ -501,9 +582,54 @@ export class GemPlayer {
   }
 
   /**
-   * Starts playback synchronously inside the user gesture so WebKitGTK/GStreamer
-   * never stalls on first click or jumps ahead after a delayed timer.
+   * Applies playback speed safely on WebKitGTK/GStreamer: pausing briefly, updating the
+   * rate, re-seeking to the exact saved timestamp, and resuming avoids GStreamer's
+   * mid-stream scaletempo stall bug.
    */
+  private applySpeed(rate: number, label: string): void {
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    this.currentSpeed = rate;
+    this.speedBtn.textContent = `${label} ▾`;
+    this.speedBtn.dataset.currentSpeed = String(rate);
+
+    const wasPlaying = !this.audioEl.paused;
+    const savedTime = this.audioEl.currentTime || 0;
+
+    if (!wasPlaying) {
+      this.audioEl.defaultPlaybackRate = rate;
+      this.audioEl.playbackRate = rate;
+      return;
+    }
+
+    this.switchingSpeed = true;
+    try {
+      this.audioEl.pause();
+      this.audioEl.defaultPlaybackRate = rate;
+      this.audioEl.playbackRate = rate;
+      if (Number.isFinite(savedTime) && savedTime > 0) {
+        this.audioEl.currentTime = savedTime;
+      }
+      const p = this.audioEl.play();
+      if (p && typeof p.then === 'function') {
+        void p
+          .then(() => {
+            this.switchingSpeed = false;
+            this.playBtn.textContent = '⏸';
+            this.playBtn.setAttribute('aria-label', 'Pause');
+          })
+          .catch(() => {
+            this.switchingSpeed = false;
+            this.playBtn.textContent = '▶';
+            this.playBtn.setAttribute('aria-label', 'Play');
+          });
+      } else {
+        this.switchingSpeed = false;
+      }
+    } catch {
+      this.switchingSpeed = false;
+    }
+  }
+
   start(): void {
     if (this.destroyed) return;
     if (this.currentGain > 1.0 && !this.gainNode) {
@@ -512,6 +638,7 @@ export class GemPlayer {
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       void this.audioCtx.resume().catch(() => undefined);
     }
+    this.audioEl.defaultPlaybackRate = this.currentSpeed;
     this.audioEl.playbackRate = this.currentSpeed;
     const promise = this.audioEl.play();
     if (promise && typeof promise.catch === 'function') {
@@ -545,11 +672,12 @@ export class GemPlayer {
 
   seekTo(seconds: number): void {
     const dur = this.audioEl.duration || 0;
-    const clamped = dur > 0 && Number.isFinite(dur) ? Math.max(0, Math.min(dur, seconds)) : Math.max(0, seconds);
+    const clamped =
+      dur > 0 && Number.isFinite(dur) ? Math.max(0, Math.min(dur, seconds)) : Math.max(0, seconds);
     this.audioEl.currentTime = clamped;
     this.updateTimeDisplay();
     this.updateProgressBar();
-    this.highlightTranscriptChunk();
+    this.highlightTranscriptChunk(true);
     this.drawWaveform(!this.audioEl.paused);
   }
 
@@ -597,43 +725,156 @@ export class GemPlayer {
     }
   }
 
-  // ── Speed & File Actions ─────────────────────────────────────────────────
+  // ── Rename / Move Modal (with Vault Folder Picker & Browse…) ─────────────
 
-  private applySpeed(rate: number, label: string): void {
-    if (!Number.isFinite(rate) || rate <= 0) return;
-    this.currentSpeed = rate;
-    this.audioEl.defaultPlaybackRate = rate;
-    if ('preservesPitch' in this.audioEl) {
-      (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+  private async openRenameModal(): Promise<void> {
+    const slashIdx = this.filePath.lastIndexOf('/');
+    const currentFolder = slashIdx >= 0 ? this.filePath.slice(0, slashIdx) : '';
+    const fullName = slashIdx >= 0 ? this.filePath.slice(slashIdx + 1) : this.filePath;
+    const dotIdx = fullName.lastIndexOf('.');
+    const baseName = dotIdx > 0 ? fullName.slice(0, dotIdx) : fullName;
+    const ext = dotIdx > 0 ? fullName.slice(dotIdx) : '';
+
+    const defaultAudioFolder = this.ctx.settings.get().audioSaveFolder || 'GemCity/Audio';
+    const vaultFolders = await this.ctx.vault.listVaultFolders([defaultAudioFolder, currentFolder]);
+
+    const modal = new Modal({ title: 'Rename or move audio', width: 500 });
+
+    // File name row
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'gc-setting-label';
+    nameLabel.textContent = 'File name';
+
+    const nameRow = document.createElement('div');
+    nameRow.className = 'gc-rename-row';
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'gc-input gc-rename-input';
+    nameInput.value = baseName;
+    nameInput.setAttribute('aria-label', 'Audio file name');
+
+    const extBadge = document.createElement('span');
+    extBadge.className = 'gc-rename-ext';
+    extBadge.textContent = ext;
+
+    nameRow.append(nameInput, extBadge);
+
+    // Folder row (dropdown + custom path + Browse… button defaulting to GemCity/Audio)
+    const folderLabel = document.createElement('label');
+    folderLabel.className = 'gc-setting-label';
+    folderLabel.textContent = 'Folder inside vault';
+
+    const folderRow = document.createElement('div');
+    folderRow.className = 'gc-rename-row';
+
+    const folderInput = document.createElement('input');
+    folderInput.type = 'text';
+    folderInput.className = 'gc-input gc-rename-input';
+    folderInput.value = currentFolder || defaultAudioFolder;
+    folderInput.placeholder = defaultAudioFolder;
+    folderInput.setAttribute('aria-label', 'Vault folder');
+
+    const browseBtn = document.createElement('button');
+    browseBtn.type = 'button';
+    browseBtn.className = 'gc-btn';
+    browseBtn.textContent = 'Browse…';
+    browseBtn.addEventListener(
+      'click',
+      asyncHandler(async () => {
+        const startDir = normalizeVaultPath(folderInput.value.trim()) || defaultAudioFolder;
+        const picked = await this.ctx.vault.pickVaultFolder(startDir);
+        if (picked.status === 'picked') {
+          folderInput.value = picked.folder || '/';
+          folderSelect.value = picked.folder;
+        } else if (picked.status === 'outside-vault') {
+          this.ctx.notify(
+            'Pick a folder inside your vault (use the Download button to save a copy outside the vault).',
+            5000
+          );
+        } else if (picked.status === 'unsupported') {
+          this.ctx.notify('Folder browser is not available here — pick from the folder list below.', 3500);
+        }
+      })
+    );
+
+    folderRow.append(folderInput, browseBtn);
+
+    const folderSelect = document.createElement('select');
+    folderSelect.className = 'gc-select';
+    folderSelect.style.width = '100%';
+    folderSelect.setAttribute('aria-label', 'Existing vault folders');
+    for (const folder of vaultFolders) {
+      const opt = document.createElement('option');
+      opt.value = folder;
+      opt.textContent = folder || '/ (Vault root)';
+      if (folder === currentFolder) opt.selected = true;
+      folderSelect.append(opt);
     }
-    this.audioEl.playbackRate = rate;
-
-    this.speedBtn.textContent = `${label} ▾`;
-    this.speedBtn.dataset.currentSpeed = String(this.currentSpeed);
-    this.speedMenu.querySelectorAll<HTMLButtonElement>('.gc-player-speed-option').forEach((btn) => {
-      const btnRate = Number.parseFloat(btn.dataset.speed ?? '');
-      btn.classList.toggle('is-selected', Math.abs(btnRate - rate) < 0.001);
+    folderSelect.addEventListener('change', () => {
+      folderInput.value = folderSelect.value || '/';
     });
-  }
-
-  private openRenameModal(): void {
-    const modal = new Modal({ title: 'Rename or move audio', width: 460 });
-
-    const label = document.createElement('label');
-    label.className = 'gc-setting-label';
-    label.textContent = 'New vault path';
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'gc-input';
-    input.style.width = '100%';
-    input.value = this.filePath;
 
     const hint = document.createElement('div');
     hint.className = 'gc-setting-desc';
-    hint.textContent = 'Companion .gems.json transcript (if present) moves with the audio file.';
+    hint.textContent =
+      'Its .gems.json transcript moves with it and links in your notes are updated automatically.';
 
-    modal.bodyEl.append(label, input, hint);
+    modal.bodyEl.append(nameLabel, nameRow, folderLabel, folderRow, folderSelect, hint);
+
+    const performSave = asyncHandler(async () => {
+      const cleanName = nameInput.value
+        .trim()
+        .replace(ext ? new RegExp(`${ext.replace('.', '\\.')}$`, 'i') : /^$/, '')
+        .trim();
+      if (!cleanName) {
+        this.ctx.notify('Enter a file name.', 3000);
+        return;
+      }
+      if (/[\\/:*?"<>|#^[\]]/.test(cleanName)) {
+        this.ctx.notify('File name contains invalid characters.', 4000);
+        return;
+      }
+
+      const rawFolder = folderInput.value.trim();
+      const targetFolder = rawFolder === '/' ? '' : normalizeVaultPath(rawFolder);
+      const nextFileName = `${cleanName}${ext}`;
+      const nextPath = targetFolder ? `${targetFolder}/${nextFileName}` : nextFileName;
+
+      if (nextPath === this.filePath) {
+        modal.close();
+        return;
+      }
+
+      if (await this.ctx.vault.exists(nextPath)) {
+        this.ctx.notify(`A file named "${nextFileName}" already exists in that folder.`, 4500);
+        return;
+      }
+
+      const oldPath = this.filePath;
+      const ok = await this.ctx.vault.rename(oldPath, nextPath);
+      if (!ok) {
+        this.ctx.notify(`Could not move/rename ${oldPath}.`, 4500);
+        return;
+      }
+
+      const oldGems = oldPath.replace(/\.[^.]+$/, '.gems.json');
+      const newGems = nextPath.replace(/\.[^.]+$/, '.gems.json');
+      if (await this.ctx.vault.exists(oldGems)) {
+        await this.ctx.vault.rename(oldGems, newGems);
+      }
+
+      this.filePath = nextPath;
+      this.filenameEl.textContent = nextFileName;
+      this.filenameEl.title = nextPath;
+      this.onRenamedCb?.(oldPath, nextPath);
+      this.ctx.notify(`Moved to ${nextPath}`, 3000);
+      modal.close();
+    });
+
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') performSave();
+    });
 
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
@@ -644,37 +885,12 @@ export class GemPlayer {
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
     saveBtn.className = 'gc-btn gc-btn-primary';
-    saveBtn.textContent = 'Rename';
-    saveBtn.addEventListener(
-      'click',
-      asyncHandler(async () => {
-        const nextPath = normalizeVaultPath(input.value.trim());
-        if (!nextPath || nextPath === this.filePath) {
-          modal.close();
-          return;
-        }
-        const oldPath = this.filePath;
-        const ok = await this.ctx.vault.rename(oldPath, nextPath);
-        if (!ok) {
-          this.ctx.notify(`Could not rename ${oldPath}.`, 4500);
-          return;
-        }
-        const oldGems = oldPath.replace(/\.[^.]+$/, '.gems.json');
-        const newGems = nextPath.replace(/\.[^.]+$/, '.gems.json');
-        if (await this.ctx.vault.exists(oldGems)) {
-          await this.ctx.vault.rename(oldGems, newGems);
-        }
-        this.filePath = nextPath;
-        this.filenameEl.textContent = nextPath.split('/').pop() || 'Audio';
-        this.filenameEl.title = nextPath;
-        this.onRenamedCb?.(oldPath, nextPath);
-        this.ctx.notify(`Renamed to ${nextPath}`, 3000);
-        modal.close();
-      })
-    );
+    saveBtn.textContent = 'Save';
+    saveBtn.addEventListener('click', performSave);
 
     modal.footerEl.append(cancelBtn, saveBtn);
     modal.open();
+    window.setTimeout(() => nameInput.select(), 0);
   }
 
   private async downloadCopy(): Promise<void> {
@@ -705,34 +921,60 @@ export class GemPlayer {
 
   private async confirmAndDelete(): Promise<void> {
     const fileName = this.filePath.split('/').pop() || this.filePath;
+    const gemsPath = this.filePath.replace(/\.[^.]+$/, '.gems.json');
+    const hasTranscript = await this.ctx.vault.exists(gemsPath);
+
     const confirmed = await confirmAction({
       title: `Delete "${fileName}"?`,
       paragraphs: [
-        'This deletes the audio file and its companion .gems.json transcript (if present).',
+        hasTranscript
+          ? `Moves "${fileName}" and its transcript to your system Trash.`
+          : `Moves "${fileName}" to your system Trash.`,
+        'The player line will also be removed from this note (press Ctrl+Z to undo the note edit).',
       ],
-      confirmLabel: 'Delete audio',
+      confirmLabel: 'Move to Trash',
       destructive: true,
     });
     if (!confirmed) return;
 
     const targetPath = this.filePath;
-    const deleted = await this.ctx.vault.deleteFile(targetPath);
-    if (!deleted) {
-      this.ctx.notify(`Could not delete ${fileName}.`, 4000);
+    const res = await this.ctx.vault.trashFile(targetPath);
+    if (!res.ok) {
+      this.ctx.notify(`Could not move ${fileName} to Trash.`, 4500);
       return;
     }
 
-    const gemsPath = targetPath.replace(/\.[^.]+$/, '.gems.json');
-    if (await this.ctx.vault.exists(gemsPath)) {
-      await this.ctx.vault.deleteFile(gemsPath);
+    if (hasTranscript) {
+      await this.ctx.vault.trashFile(gemsPath);
     }
 
-    this.showDeleted();
+    // Remove the embed line from the active note via editor.setContent() (supports Ctrl+Z)
+    let removedLine = false;
+    const editorContent = this.ctx.api.editor.getContent();
+    if (editorContent !== null) {
+      const updated = removeAudioEmbedFromMarkdown(editorContent, targetPath);
+      if (updated !== editorContent) {
+        this.ctx.api.editor.setContent(updated);
+        removedLine = true;
+      }
+    }
+
+    if (!removedLine) {
+      this.showDeleted();
+    } else {
+      this.destroy();
+    }
+
     this.onDeletedCb?.(targetPath);
-    this.ctx.notify(`Deleted ${fileName}.`, 3000);
+    this.ctx.notify(
+      res.usedSystemTrash
+        ? `Moved ${fileName} to Trash${removedLine ? ' and removed from note' : ''}.`
+        : `Deleted ${fileName}${removedLine ? ' and removed from note' : ''}.`,
+      3500
+    );
   }
 
-  // ── Time, Progress, Waveform & Transcript ────────────────────────────────
+  // ── Time, Progress, Waveform & Follow-Along Transcript ───────────────────
 
   private formatTime(seconds: number): string {
     if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -871,40 +1113,35 @@ export class GemPlayer {
     this.readAlongBtn.classList.toggle('is-active', this.transcriptVisible);
   }
 
-  private highlightTranscriptChunk(): void {
-    if (!this.timings || !this.transcriptEl || !this.transcriptVisible) return;
-    const t = this.audioEl.currentTime;
+  private highlightTranscriptChunk(forceScroll: boolean): void {
+    if (!this.transcriptEl || !this.transcriptVisible || this.segments.length === 0) return;
+    const t = this.audioEl.currentTime || 0;
+    let activeIdx = -1;
+    for (let i = 0; i < this.segments.length; i++) {
+      const seg = this.segments[i];
+      if (t >= seg.startTime && t < seg.startTime + seg.duration) {
+        activeIdx = i;
+        break;
+      }
+    }
+    if (activeIdx === this.lastActiveSegment && !forceScroll) return;
+    this.lastActiveSegment = activeIdx;
+
     const nodes = this.transcriptEl.querySelectorAll<HTMLElement>('[data-chunk-index]');
-    for (let i = 0; i < this.timings.chunks.length; i++) {
-      const c = this.timings.chunks[i];
-      const el = nodes[i];
-      if (!el) continue;
-      const active = t >= c.startTime && t < c.startTime + c.duration;
-      el.classList.toggle('is-active', active);
-      if (active && typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    for (let i = 0; i < nodes.length; i++) {
+      const isActive = i === activeIdx;
+      nodes[i].classList.toggle('is-active', isActive);
+      if (isActive && typeof nodes[i].scrollIntoView === 'function') {
+        nodes[i].scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
       }
     }
   }
 
   private clearTranscriptHighlight(): void {
+    this.lastActiveSegment = -1;
     if (!this.transcriptEl) return;
     this.transcriptEl
       .querySelectorAll('.is-active')
       .forEach((el) => el.classList.remove('is-active'));
-  }
-
-  private stopGainOutsideClick(): void {
-    if (!this.gainOutsideHandler) return;
-    this.container.removeEventListener('mousedown', this.gainOutsideHandler);
-    document.removeEventListener('mousedown', this.gainOutsideHandler);
-    this.gainOutsideHandler = null;
-  }
-
-  private stopSpeedOutsideClick(): void {
-    if (!this.speedOutsideHandler) return;
-    this.container.removeEventListener('mousedown', this.speedOutsideHandler);
-    document.removeEventListener('mousedown', this.speedOutsideHandler);
-    this.speedOutsideHandler = null;
   }
 }

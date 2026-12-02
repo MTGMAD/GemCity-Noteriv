@@ -18,6 +18,7 @@ function getHostBridge(): NoterivHostBridge | null {
   if (!isRecord(win) || !isRecord(win.electronAPI)) return null;
   const api = win.electronAPI;
   const bridge: NoterivHostBridge = {};
+
   if (typeof api.createDir === 'function') {
     bridge.createDir = api.createDir.bind(api) as NoterivHostBridge['createDir'];
   }
@@ -41,11 +42,20 @@ function getHostBridge(): NoterivHostBridge | null {
   if (typeof api.saveFileDialog === 'function') {
     bridge.saveFileDialog = api.saveFileDialog.bind(api) as NoterivHostBridge['saveFileDialog'];
   }
-  if (typeof api.trashFile === 'function') {
-    bridge.trashFile = api.trashFile.bind(api) as NoterivHostBridge['trashFile'];
+  if (typeof api.showOpenDialog === 'function') {
+    bridge.showOpenDialog = api.showOpenDialog.bind(api) as NoterivHostBridge['showOpenDialog'];
+  }
+  if (typeof api.trashSystem === 'function') {
+    bridge.trashSystem = api.trashSystem.bind(api) as NoterivHostBridge['trashSystem'];
   }
   if (typeof api.listAllFiles === 'function') {
     bridge.listAllFiles = api.listAllFiles.bind(api) as NoterivHostBridge['listAllFiles'];
+  }
+  if (typeof api.listVaultFiles === 'function') {
+    bridge.listVaultFiles = api.listVaultFiles.bind(api) as NoterivHostBridge['listVaultFiles'];
+  }
+  if (typeof api.onVaultChanged === 'function') {
+    bridge.onVaultChanged = api.onVaultChanged.bind(api) as NoterivHostBridge['onVaultChanged'];
   }
   return bridge;
 }
@@ -72,9 +82,9 @@ function rememberLastSaveFolder(filePath: string): void {
 }
 
 /**
- * VaultAdapter wraps Noteriv's official api.vault for all standard operations and
- * safely feature-detects Noteriv desktop host helpers (createDir, binary read/write,
- * native Save As dialog, copyFile, renameUpdatingLinks, trashFile) with fallbacks.
+ * VaultAdapter wraps Noteriv's official api.vault and safely feature-detects Noteriv's
+ * desktop Tauri bridge methods (trashSystem, showOpenDialog, saveFileDialog, copyFile,
+ * renameUpdatingLinks, createDir, readBinaryFile, writeBinaryFile, onVaultChanged).
  */
 export class VaultAdapter {
   constructor(private readonly api: PluginAPI) {}
@@ -88,6 +98,17 @@ export class VaultAdapter {
     if (!base) return null;
     const clean = normalizeVaultPath(relativePath);
     return clean ? `${base.replace(/\/+$/, '')}/${clean}` : base;
+  }
+
+  toRelativePath(rawPath: string): string | null {
+    const clean = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const base = this.api.app.vaultPath?.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!base) return normalizeVaultPath(clean);
+    if (clean === base) return '';
+    if (clean.startsWith(`${base}/`)) {
+      return normalizeVaultPath(clean.slice(base.length + 1));
+    }
+    return null;
   }
 
   async readText(relativePath: string): Promise<string | null> {
@@ -104,27 +125,170 @@ export class VaultAdapter {
   }
 
   async exists(relativePath: string): Promise<boolean> {
-    return this.api.vault.exists(normalizeVaultPath(relativePath));
+    const clean = normalizeVaultPath(relativePath);
+    // Check text first; for binary files (e.g. MP3) readFile returns null on invalid UTF-8,
+    // so check readBinaryFile when available.
+    if (await this.api.vault.exists(clean)) return true;
+    const bridge = getHostBridge();
+    const abs = this.toAbsolutePath(clean);
+    if (bridge?.readBinaryFile && abs) {
+      try {
+        const b64 = await bridge.readBinaryFile(abs);
+        return b64 !== null;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
-  async deleteFile(relativePath: string): Promise<boolean> {
+  /**
+   * Moves a vault file to the OS Trash via Noteriv's `trashSystem(absPath)`.
+   * Falls back to `api.vault.delete` only when `trashSystem` is unavailable.
+   */
+  async trashFile(relativePath: string): Promise<{ ok: boolean; usedSystemTrash: boolean }> {
     const clean = normalizeVaultPath(relativePath);
     const bridge = getHostBridge();
     const abs = this.toAbsolutePath(clean);
-    if (bridge?.trashFile && abs) {
+    if (bridge?.trashSystem && abs) {
       try {
-        const trashed = await bridge.trashFile(abs);
-        if (trashed) return true;
-      } catch {
-        // Fall through to api.vault.delete
+        await bridge.trashSystem(abs);
+        return { ok: true, usedSystemTrash: true };
+      } catch (error: unknown) {
+        console.error('GemCity: trashSystem failed:', error);
+        return { ok: false, usedSystemTrash: true };
       }
     }
-    return this.api.vault.delete(clean);
+    const deleted = await this.api.vault.delete(clean);
+    return { ok: deleted, usedSystemTrash: false };
+  }
+
+  async deleteFile(relativePath: string): Promise<boolean> {
+    const res = await this.trashFile(relativePath);
+    return res.ok;
   }
 
   async list(dir?: string): Promise<VaultListEntry[]> {
     const clean = dir ? normalizeVaultPath(dir) : undefined;
     return this.api.vault.list(clean);
+  }
+
+  /** Lists unique vault folder paths (sorted) for folder pickers. */
+  async listVaultFolders(defaultFolders: string[] = []): Promise<string[]> {
+    const folders = new Set<string>(['']);
+    for (const f of defaultFolders) {
+      const clean = normalizeVaultPath(f);
+      if (clean) folders.add(clean);
+    }
+
+    const bridge = getHostBridge();
+    const base = this.api.app.vaultPath;
+    if (bridge?.listVaultFiles && base) {
+      try {
+        const all = await bridge.listVaultFiles(base);
+        for (const item of all) {
+          const rel = this.toRelativePath(item) ?? normalizeVaultPath(item);
+          if (!rel) continue;
+          const parts = rel.split('/');
+          for (let i = 1; i < parts.length; i++) {
+            const dir = parts.slice(0, i).join('/');
+            if (dir && !dir.startsWith('.')) folders.add(dir);
+          }
+        }
+      } catch {
+        // Fall through
+      }
+    } else if (bridge?.listAllFiles && base) {
+      try {
+        const all = await bridge.listAllFiles(base);
+        for (const item of all) {
+          const rel = normalizeVaultPath(item.relativePath);
+          const parts = rel.split('/');
+          for (let i = 1; i < parts.length; i++) {
+            const dir = parts.slice(0, i).join('/');
+            if (dir && !dir.startsWith('.')) folders.add(dir);
+          }
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    return Array.from(folders).sort((a, b) => a.localeCompare(b));
+  }
+
+  /**
+   * Opens the OS native folder picker starting inside `defaultRelativeFolder` (e.g. GemCity/Audio).
+   * Returns `{ status: 'picked', folder } | { status: 'outside-vault' } | { status: 'canceled' } | { status: 'unsupported' }`.
+   */
+  async pickVaultFolder(
+    defaultRelativeFolder: string
+  ): Promise<
+    | { status: 'picked'; folder: string }
+    | { status: 'outside-vault'; absPath: string }
+    | { status: 'canceled' }
+    | { status: 'unsupported' }
+  > {
+    const bridge = getHostBridge();
+    if (!bridge?.showOpenDialog) return { status: 'unsupported' };
+
+    const defaultAbs =
+      this.toAbsolutePath(defaultRelativeFolder) ?? this.api.app.vaultPath ?? undefined;
+
+    const result = await bridge.showOpenDialog({
+      properties: ['openDirectory'],
+      title: 'Choose vault folder',
+      defaultPath: defaultAbs,
+    });
+
+    if (!result || result.canceled || !result.filePaths?.length) {
+      return { status: 'canceled' };
+    }
+
+    const pickedAbs = result.filePaths[0];
+    const rel = this.toRelativePath(pickedAbs);
+    if (rel === null) {
+      return { status: 'outside-vault', absPath: pickedAbs };
+    }
+    return { status: 'picked', folder: rel };
+  }
+
+  /** Subscribes to Noteriv's native filesystem watcher (`vault:changed`). */
+  onVaultChanged(handler: (changedPath: string) => void): () => void {
+    const bridge = getHostBridge();
+    if (!bridge?.onVaultChanged) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    try {
+      const res = bridge.onVaultChanged((p) => {
+        if (!disposed && typeof p === 'string') handler(p);
+      });
+      if (typeof res === 'function') {
+        unsub = res;
+      } else if (res && typeof (res as Promise<() => void>).then === 'function') {
+        void (res as Promise<() => void>).then((fn) => {
+          if (disposed) {
+            try {
+              fn();
+            } catch {
+              // Ignore cleanup error
+            }
+          } else {
+            unsub = fn;
+          }
+        });
+      }
+    } catch {
+      return () => {};
+    }
+    return () => {
+      disposed = true;
+      try {
+        unsub?.();
+      } catch {
+        // Ignore cleanup error
+      }
+    };
   }
 
   async ensureFolder(relativeFolder: string): Promise<boolean> {
@@ -203,7 +367,6 @@ export class VaultAdapter {
       }
     }
 
-    // Text fallback when running outside desktop bridge
     const content = await this.readText(oldClean);
     if (content === null) return false;
     const wrote = await this.writeText(newClean, content);
@@ -211,12 +374,6 @@ export class VaultAdapter {
     return this.api.vault.delete(oldClean);
   }
 
-  /**
-   * Opens the OS native "Save as" window (via Noteriv's saveFileDialog) so the user can
-   * choose any folder and filename. Preserves the exact granted path (required by Noteriv's
-   * Tauri scope check) and falls back from copyFile to writeBinaryFile for WebDAV/GVFS mounts
-   * where std::fs::copy can fail on metadata/permission copy.
-   */
   async saveCopyWithDialog(
     relativePath: string
   ): Promise<{ status: 'saved'; fileName: string } | { status: 'canceled' } | { status: 'unsupported' }> {
@@ -232,7 +389,6 @@ export class VaultAdapter {
     const lastFolder = loadLastSaveFolder();
     const defaultPath = lastFolder ? `${lastFolder}/${fileName}` : fileName;
 
-    // Must use the exact path returned by saveFileDialog so Noteriv's Tauri scope grant matches.
     const destPath = await bridge.saveFileDialog(defaultPath);
     if (!destPath) return { status: 'canceled' };
 
@@ -251,7 +407,6 @@ export class VaultAdapter {
       }
     }
 
-    // Fallback: plain fs::write via writeBinaryFile (works on WebDAV/GVFS mounts where fs::copy fails)
     if (!ok && bridge.writeBinaryFile) {
       const b64 = await this.readBinaryBase64(clean);
       if (b64) {

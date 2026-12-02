@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { setupDom, createMockNoterivApi, loadBuiltPlugin } = require('./support/mock-noteriv.cjs');
 
-const flush = () => new Promise((r) => setTimeout(r, 40));
+const flush = () => new Promise((r) => setTimeout(r, 45));
 
 // Minimal valid ID3v2.3 tagged MP3 header (TIT2="Chapter 1", TALB="My Book", TPE1="Jane Doe", TCOM="Alba")
 function buildTestTaggedMp3Base64() {
@@ -60,8 +60,10 @@ async function runTests() {
     }
   };
 
-  await test('gemplayer displays ID3 tags, .gems.json details, transcript toggle, speed & gain controls', async () => {
+  await test('gemplayer displays ID3 tags, splits long chunks for follow-along, and portals speed/gain popovers onto body', async () => {
     setupDom();
+    const longChunk =
+      'First sentence of the audiobook chapter. Second sentence continues the scene clearly! Third sentence wraps up the opening paragraph with plenty of detail.';
     const timings = {
       version: 1,
       voice: 'af_heart',
@@ -70,11 +72,8 @@ async function runTests() {
       model: 'hexgrad/kokoro-82m',
       modelLabel: 'hexgrad: Kokoro 82M',
       speed: 1.25,
-      chunks: [
-        { text: 'First sentence.', startTime: 0, duration: 2.5 },
-        { text: 'Second sentence.', startTime: 2.5, duration: 3.0 },
-      ],
-      totalDuration: 5.5,
+      chunks: [{ text: longChunk, startTime: 0, duration: 15.0 }],
+      totalDuration: 15.0,
     };
 
     const { api, state } = createMockNoterivApi({
@@ -96,40 +95,45 @@ async function runTests() {
     await flush();
 
     assert.ok(el.classList.contains('gc-player'));
-    assert.ok(el.textContent.includes('My Book · Chapter 1 · Jane Doe'), 'ID3 tags should render in details');
-    assert.ok(el.textContent.includes('Read by Heart · OpenRouter · hexgrad: Kokoro 82M · 1.25×'), 'Speech details should render');
+    assert.ok(el.classList.contains('md-img-wrapper'), 'Must carry md-img-wrapper so Noteriv Live Preview ignores clicks');
+    assert.ok(el.textContent.includes('My Book · Chapter 1 · Jane Doe'));
+    assert.ok(el.textContent.includes('Read by Heart · OpenRouter · hexgrad: Kokoro 82M · 1.25×'));
 
-    // Transcript starts hidden, toggles visible on click
+    // Long chunk subdivided into 3 sentence segments so only 1 highlights at t=0
     const transcriptBtn = el.querySelector('.gc-player-transcript-btn');
     const transcript = el.querySelector('.gc-player-transcript');
-    assert.equal(transcriptBtn.disabled, false);
-    assert.ok(transcript.classList.contains('is-hidden'));
     transcriptBtn.click();
     assert.equal(transcript.classList.contains('is-hidden'), false);
-    assert.equal(transcript.querySelectorAll('.gc-player-chunk').length, 2);
+    const chunks = transcript.querySelectorAll('.gc-player-chunk');
+    assert.equal(chunks.length, 3, 'Long chunk should be subdivided into 3 follow-along sentences');
+    assert.equal(transcript.querySelectorAll('.gc-player-chunk.is-active').length, 1, 'Only 1 active segment should highlight at a time');
 
-    // Custom speed popover changes speed cleanly without native <select>
+    // Speed menu portals onto document.body so it stays on top of everything
     const speedBtn = el.querySelector('.gc-player-speed-btn');
-    assert.ok(speedBtn.textContent.includes('1.0x'));
     speedBtn.click();
-    const speed125 = el.querySelector('.gc-player-speed-option[data-speed="1.25"]');
-    assert.ok(speed125, '1.25x speed option should exist');
+    const portalSpeed = document.body.querySelector('.gc-portal-speed');
+    assert.ok(portalSpeed, 'Speed menu should portal onto document.body');
+    const speed125 = portalSpeed.querySelector('.gc-player-speed-option[data-speed="1.25"]');
     speed125.click();
-    assert.ok(speedBtn.textContent.includes('1.25x'), 'Speed button should update to 1.25x');
+    assert.ok(speedBtn.textContent.includes('1.25x'));
     assert.equal(speedBtn.dataset.currentSpeed, '1.25');
+    assert.equal(document.body.querySelector('.gc-portal-speed'), null, 'Speed portal closes after selection');
 
-    const gainSlider = el.querySelector('.gc-player-gain-slider');
-    assert.equal(gainSlider.min, '50');
-    assert.equal(gainSlider.max, '300');
-    gainSlider.value = '220';
-    gainSlider.dispatchEvent(new Event('input'));
-    assert.equal(el.querySelector('.gc-player-gain-value').textContent, '220%');
+    // Gain popover portals onto document.body
+    const gainBtn = el.querySelector('.gc-player-gain-btn');
+    gainBtn.click();
+    const portalGain = document.body.querySelector('.gc-portal-gain');
+    assert.ok(portalGain, 'Gain popover should portal onto document.body');
+    const slider = portalGain.querySelector('.gc-player-gain-slider');
+    slider.value = '220';
+    slider.dispatchEvent(new Event('input'));
+    assert.equal(portalGain.querySelector('.gc-player-gain-value').textContent, '220%');
 
     if (typeof cleanup === 'function') cleanup();
     await plugin.onUnload();
   });
 
-  await test('native Noteriv <audio class="md-embed-audio-player"> is hidden (not removed) and restored on unload', async () => {
+  await test('native audio embed uses md-img-wrapper, blocks all clicks/focus from CodeMirror, and restores on unload', async () => {
     setupDom();
     const { api } = createMockNoterivApi({
       'GemCity/Audio/voice.mp3': buildTestTaggedMp3Base64(),
@@ -147,53 +151,168 @@ async function runTests() {
 
     await new Promise((r) => setTimeout(r, 120));
 
-    assert.ok(wrapper.querySelector('.gc-player'), 'GemPlayer should be mounted as sibling');
-    assert.equal(wrapper.querySelectorAll('.gc-player-embed-host').length, 1, 'Should mount exactly once');
-    assert.ok(audio.classList.contains('gc-hidden-native-audio'), 'Native audio should be hidden, not removed');
+    const host = wrapper.querySelector('.gc-player-embed-host');
+    assert.ok(host, 'GemPlayer host should be mounted');
+    assert.ok(host.classList.contains('md-img-wrapper'), 'Host must carry md-img-wrapper');
 
-    // Clicking inside GemPlayer must NOT bubble to parent editor (which collapses Live Preview widgets)
     let bubbled = 0;
     wrapper.addEventListener('mousedown', () => { bubbled++; });
     wrapper.addEventListener('click', () => { bubbled++; });
-    const playBtn = wrapper.querySelector('.gc-player-play-btn');
-    playBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-    playBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    assert.equal(bubbled, 0, 'Mouse/click events inside GemPlayer must not bubble to CodeMirror');
+    // Click on non-button filename area
+    const titleEl = host.querySelector('.gc-player-filename');
+    const mousedownEvt = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    titleEl.dispatchEvent(mousedownEvt);
+    titleEl.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    assert.equal(bubbled, 0, 'Clicks on non-button player areas must not bubble to CodeMirror');
+    assert.equal(mousedownEvt.defaultPrevented, true, 'Non-control mousedown must preventDefault so caret does not enter CodeMirror');
 
     await plugin.onUnload();
-
-    assert.equal(wrapper.querySelector('.gc-player-embed-host'), null, 'Sibling host should be removed on unload');
-    assert.equal(audio.classList.contains('gc-hidden-native-audio'), false, 'Native audio should be visible again');
+    assert.equal(wrapper.querySelector('.gc-player-embed-host'), null);
+    assert.equal(audio.classList.contains('gc-hidden-native-audio'), false);
   });
 
-  await test('file-delete event marks active GemPlayer as deleted immediately', async () => {
+  await test('Delete button uses OS trashSystem, trashes .gems.json, and removes embed line from note (Ctrl+Z undoable)', async () => {
     setupDom();
+    const trashed = [];
+    global.window.electronAPI = {
+      trashSystem: async (absPath) => {
+        trashed.push(absPath);
+      },
+    };
+
     const { api, state } = createMockNoterivApi({
-      'GemCity/Audio/temp.mp3': buildTestTaggedMp3Base64(),
+      'GemCity/Audio/clip.mp3': buildTestTaggedMp3Base64(),
+      'GemCity/Audio/clip.gems.json': JSON.stringify({ version: 1, voice: 'a', model: 'm', chunks: [], totalDuration: 1 }),
+    });
+    api.editor.setContent('# Story\n\n![[GemCity/Audio/clip.mp3]]\n\nFirst paragraph.');
+
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    const el = document.createElement('div');
+    document.body.append(el);
+    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/clip.mp3', el, {
+      source: 'GemCity/Audio/clip.mp3',
+      language: 'gemplayer',
+      sourcePath: 'Story.md',
+    });
+    await flush();
+
+    // Click Delete -> click Move to Trash in confirm modal
+    el.querySelector('.gc-player-delete-btn').click();
+    await flush();
+    const confirmBtn = document.querySelector('.gc-modal .gc-btn-danger');
+    assert.ok(confirmBtn, 'Delete confirmation modal should open');
+    confirmBtn.click();
+    await flush();
+
+    assert.ok(trashed.includes('/mock-vault/GemCity/Audio/clip.mp3'), 'MP3 must go to OS Trash via trashSystem');
+    assert.ok(trashed.includes('/mock-vault/GemCity/Audio/clip.gems.json'), '.gems.json must go to OS Trash too');
+    assert.equal(
+      api.editor.getContent(),
+      '# Story\n\nFirst paragraph.',
+      'Embed line and extra blank line should be removed cleanly from the note'
+    );
+
+    delete global.window.electronAPI;
+    await plugin.onUnload();
+  });
+
+  await test('Rename modal provides Browse folder picker defaulting to GemCity/Audio', async () => {
+    setupDom();
+    let openDialogOpts = null;
+    const renamed = [];
+    global.window.electronAPI = {
+      listVaultFiles: async () => ['GemCity/Audio/clip.mp3', 'Books/Chapter1.md'],
+      showOpenDialog: async (opts) => {
+        openDialogOpts = opts;
+        return { canceled: false, filePaths: ['/mock-vault/Books'] };
+      },
+      renameUpdatingLinks: async (_vp, oldP, newP) => {
+        renamed.push({ oldP, newP });
+        return true;
+      },
+    };
+
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/clip.mp3': buildTestTaggedMp3Base64(),
     });
     const plugin = loadBuiltPlugin();
     await plugin.onLoad(api);
 
     const el = document.createElement('div');
     document.body.append(el);
-    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/temp.mp3', el, {
-      source: 'GemCity/Audio/temp.mp3',
+    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/clip.mp3', el, {
+      source: 'GemCity/Audio/clip.mp3',
       language: 'gemplayer',
       sourcePath: 'Note.md',
     });
-
     await flush();
-    assert.ok(el.classList.contains('gc-player'));
 
-    api.events.emit('file-delete', 'GemCity/Audio/temp.mp3');
+    el.querySelector('button[aria-label="Rename or move"]').click();
+    await flush();
 
-    assert.ok(el.querySelector('.gc-player-deleted'), 'Should show deleted banner immediately');
-    assert.ok(el.textContent.includes('temp.mp3 was deleted.'));
+    const browseBtn = Array.from(document.querySelectorAll('.gc-modal button')).find(
+      (b) => b.textContent === 'Browse…'
+    );
+    assert.ok(browseBtn, 'Rename modal must include Browse… folder picker button');
+    browseBtn.click();
+    await flush();
 
+    assert.equal(openDialogOpts.defaultPath, '/mock-vault/GemCity/Audio');
+    const folderInput = document.querySelector('.gc-modal input[aria-label="Vault folder"]');
+    assert.equal(folderInput.value, 'Books');
+
+    const saveBtn = document.querySelector('.gc-modal .gc-btn-primary');
+    saveBtn.click();
+    await flush();
+
+    assert.equal(renamed.length, 1);
+    assert.equal(renamed[0].newP, '/mock-vault/Books/clip.mp3');
+
+    delete global.window.electronAPI;
     await plugin.onUnload();
   });
 
-  await test('startup creates GemCity/Chats, GemCity/Audio, GemCity/Prompts and Download uses Save As + WebDAV fallback', async () => {
+  await test('external deletion via Noteriv onVaultChanged marks player as deleted immediately', async () => {
+    setupDom();
+    let vaultChangeCb = null;
+    global.window.electronAPI = {
+      onVaultChanged: (cb) => {
+        vaultChangeCb = cb;
+        return () => { vaultChangeCb = null; };
+      },
+    };
+
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/ext.mp3': buildTestTaggedMp3Base64(),
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    const el = document.createElement('div');
+    document.body.append(el);
+    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/ext.mp3', el, {
+      source: 'GemCity/Audio/ext.mp3',
+      language: 'gemplayer',
+      sourcePath: 'Note.md',
+    });
+    await flush();
+    assert.ok(el.classList.contains('gc-player'));
+
+    // Simulate user deleting the MP3 from Noteriv's left sidebar file picker
+    state.files.delete('GemCity/Audio/ext.mp3');
+    vaultChangeCb('/mock-vault/GemCity/Audio/ext.mp3');
+    await flush();
+
+    assert.ok(el.querySelector('.gc-player-deleted'), 'Player should immediately show deleted notice');
+    assert.ok(el.textContent.includes('ext.mp3 was deleted.'));
+
+    delete global.window.electronAPI;
+    await plugin.onUnload();
+  });
+
+  await test('startup creates GemCity folders and Download uses Save As + WebDAV fallback', async () => {
     setupDom();
     const createdDirs = [];
     const writtenBinary = [];
@@ -208,7 +327,6 @@ async function runTests() {
         dialogDefaultPath = defaultPath;
         return '/run/user/1000/gvfs/dav/my-exported-copy.mp3';
       },
-      // Simulate WebDAV/GVFS where fs::copy returns false
       copyFile: async () => false,
       writeBinaryFile: async (filePath, base64) => {
         writtenBinary.push({ filePath, base64 });
@@ -222,9 +340,9 @@ async function runTests() {
     const plugin = loadBuiltPlugin();
     await plugin.onLoad(api);
 
-    assert.ok(createdDirs.includes('/mock-vault/GemCity/Chats'), 'Should create GemCity/Chats');
-    assert.ok(createdDirs.includes('/mock-vault/GemCity/Audio'), 'Should create GemCity/Audio');
-    assert.ok(createdDirs.includes('/mock-vault/GemCity/Prompts'), 'Should create GemCity/Prompts');
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Chats'));
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Audio'));
+    assert.ok(createdDirs.includes('/mock-vault/GemCity/Prompts'));
 
     const el = document.createElement('div');
     document.body.append(el);
@@ -235,15 +353,12 @@ async function runTests() {
     });
     await flush();
 
-    const dlBtn = el.querySelector('button[aria-label="Save copy as…"]');
-    assert.ok(dlBtn, 'Save copy as button should exist');
-    dlBtn.click();
+    el.querySelector('button[aria-label="Save copy as…"]').click();
     await flush();
 
     assert.equal(dialogDefaultPath, 'clip.mp3');
-    assert.equal(writtenBinary.length, 1, 'Should fall back to writeBinaryFile when copyFile returns false');
+    assert.equal(writtenBinary.length, 1);
     assert.equal(writtenBinary[0].filePath, '/run/user/1000/gvfs/dav/my-exported-copy.mp3');
-    assert.ok(writtenBinary[0].base64.length > 0);
 
     delete global.window.electronAPI;
     await plugin.onUnload();

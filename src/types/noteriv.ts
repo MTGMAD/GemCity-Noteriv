@@ -107,6 +107,17 @@ export interface PluginAPI {
  * Optional host bridge methods exposed by Noteriv's Tauri desktop shell on window.electronAPI.
  * All calls are feature-detected and gracefully fall back when absent.
  */
+export interface OpenDialogOptions {
+  properties?: string[];
+  title?: string;
+  defaultPath?: string;
+}
+
+export interface OpenDialogResult {
+  canceled: boolean;
+  filePaths: string[];
+}
+
 export interface NoterivHostBridge {
   createDir?: (dirPath: string) => Promise<boolean>;
   readBinaryFile?: (filePath: string) => Promise<string | null>;
@@ -120,6 +131,9 @@ export interface NoterivHostBridge {
     openFiles?: string[]
   ) => Promise<boolean>;
   saveFileDialog?: (defaultPath?: string) => Promise<string | null>;
-  trashFile?: (filePath: string) => Promise<boolean>;
+  showOpenDialog?: (options?: OpenDialogOptions) => Promise<OpenDialogResult>;
+  trashSystem?: (filePath: string) => Promise<unknown>;
   listAllFiles?: (dirPath: string) => Promise<Array<{ filePath: string; relativePath: string }>>;
+  listVaultFiles?: (dirPath: string) => Promise<string[]>;
+  onVaultChanged?: (cb: (changedPath: string) => void) => (() => void) | Promise<() => void>;
 }

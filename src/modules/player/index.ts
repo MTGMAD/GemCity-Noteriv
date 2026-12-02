@@ -50,9 +50,10 @@ interface CachedAudioAsset {
 /**
  * GemAudio Player module:
  * - Enhances native Noteriv `<audio class="md-embed-audio-player">` embeds without mutating
- *   CodeMirror's widget node (hides the native `<audio>` and inserts a non-editable sibling).
+ *   CodeMirror's widget node, using `md-img-wrapper` so clicking anywhere never collapses Live Preview.
  * - Renders ` ```gemplayer ` fenced code blocks via api.markdown.registerCodeBlockProcessor.
- * - Cleans up all players, observers, cached object URLs, listeners, and commands on unload.
+ * - Watches BOTH `file-delete` and Noteriv's native filesystem watcher (`onVaultChanged`) so
+ *   deleting an MP3 from the left sidebar immediately marks its player as deleted and cleans up its transcript.
  */
 export class GemAudioPlayerModule implements GemModule {
   readonly id = 'gemAudioPlayer' as const;
@@ -65,9 +66,11 @@ export class GemAudioPlayerModule implements GemModule {
   private players = new Set<GemPlayer>();
   private domObserver: MutationObserver | null = null;
   private scanTimer: number | null = null;
+  private vaultCheckTimer: number | null = null;
   private domPlayers = new Map<HTMLAudioElement, { player: GemPlayer; host: HTMLElement }>();
   private assetCache = new Map<string, CachedAudioAsset>();
   private deleteHandler: ((...args: unknown[]) => void) | null = null;
+  private unsubVaultWatcher: (() => void) | null = null;
 
   isLoaded(): boolean {
     return this.loaded;
@@ -90,6 +93,7 @@ export class GemAudioPlayerModule implements GemModule {
         return;
       }
 
+      el.classList.add('md-img-wrapper');
       el.setAttribute('contenteditable', 'false');
       let mountedPlayer: GemPlayer | null = null;
       let cancelled = false;
@@ -115,20 +119,16 @@ export class GemAudioPlayerModule implements GemModule {
     // 2. Native Noteriv audio embed enhancer (<audio class="md-embed-audio-player">)
     this.startDomObserver(ctx);
 
-    // 3. React immediately to deleted audio files
+    // 3. React immediately to deleted audio files (both plugin events and Tauri filesystem watcher)
     this.deleteHandler = (deletedPathArg: unknown) => {
       if (typeof deletedPathArg !== 'string') return;
-      const deleted = normalizeVaultPath(deletedPathArg);
-      this.evictAsset(deleted);
-      for (const player of [...this.players]) {
-        const p = player.getFilePath();
-        if (p === deleted || p.startsWith(`${deleted}/`)) {
-          player.showDeleted();
-          this.players.delete(player);
-        }
-      }
+      void this.handleAudioDeleted(ctx, deletedPathArg);
     };
     ctx.api.events.on('file-delete', this.deleteHandler);
+
+    this.unsubVaultWatcher = ctx.vault.onVaultChanged((changedPath) => {
+      this.scheduleMissingAudioCheck(ctx, changedPath);
+    });
 
     // 4. Playback commands
     ctx.api.ui.addCommand({
@@ -168,9 +168,18 @@ export class GemAudioPlayerModule implements GemModule {
       this.deleteHandler = null;
     }
 
+    if (this.unsubVaultWatcher) {
+      this.unsubVaultWatcher();
+      this.unsubVaultWatcher = null;
+    }
+
     if (this.scanTimer !== null) {
       window.clearTimeout(this.scanTimer);
       this.scanTimer = null;
+    }
+    if (this.vaultCheckTimer !== null) {
+      window.clearTimeout(this.vaultCheckTimer);
+      this.vaultCheckTimer = null;
     }
 
     if (this.domObserver) {
@@ -178,7 +187,6 @@ export class GemAudioPlayerModule implements GemModule {
       this.domObserver = null;
     }
 
-    // Unhide native <audio> elements and remove sibling GemPlayer hosts
     for (const [audio, entry] of this.domPlayers) {
       entry.player.destroy();
       this.players.delete(entry.player);
@@ -206,6 +214,55 @@ export class GemAudioPlayerModule implements GemModule {
 
     this.ctx = null;
     this.loaded = false;
+  }
+
+  // ── External Deletion Watcher (Left File Picker / OS) ────────────────────
+
+  private async handleAudioDeleted(ctx: PluginContext, rawPath: string): Promise<void> {
+    const deleted = this.toVaultRelativePath(ctx, rawPath);
+    if (!deleted) return;
+    this.evictAsset(deleted);
+
+    for (const player of [...this.players]) {
+      const p = player.getFilePath();
+      if (p === deleted || p.startsWith(`${deleted}/`)) {
+        player.showDeleted();
+        this.players.delete(player);
+      }
+    }
+
+    // If an MP3 was deleted externally, move its orphaned .gems.json transcript to Trash too
+    if (isAudioPath(deleted)) {
+      const gemsPath = deleted.replace(/\.[^.]+$/, '.gems.json');
+      if (await ctx.vault.exists(gemsPath)) {
+        await ctx.vault.trashFile(gemsPath);
+      }
+    }
+  }
+
+  private scheduleMissingAudioCheck(ctx: PluginContext, changedPath: string): void {
+    const relChanged = this.toVaultRelativePath(ctx, changedPath);
+    if (relChanged && isAudioPath(relChanged)) {
+      void (async () => {
+        if (!(await ctx.vault.exists(relChanged))) {
+          await this.handleAudioDeleted(ctx, relChanged);
+        }
+      })();
+    }
+
+    if (this.vaultCheckTimer !== null) return;
+    this.vaultCheckTimer = window.setTimeout(() => {
+      this.vaultCheckTimer = null;
+      if (!this.loaded || this.players.size === 0) return;
+      void (async () => {
+        for (const player of [...this.players]) {
+          const path = player.getFilePath();
+          if (!(await ctx.vault.exists(path))) {
+            await this.handleAudioDeleted(ctx, path);
+          }
+        }
+      })();
+    }, 150);
   }
 
   // ── Native Audio Embed Enhancement (CodeMirror-safe) ─────────────────────
@@ -239,19 +296,17 @@ export class GemAudioPlayerModule implements GemModule {
       const relPath = this.toVaultRelativePath(ctx, rawPath);
       if (!relPath || !isAudioPath(relPath)) return;
 
-      // Mark immediately so overlapping scans never double-mount
       audio.dataset.gcEnhanced = 'true';
       audio.classList.add('gc-hidden-native-audio');
 
-      // Insert a non-editable sibling right after <audio> — NEVER remove/replace <audio>,
-      // because CodeMirror 6 owns the widget node and replacing it causes an infinite rebuild loop.
       const existingNext = audio.nextElementSibling;
       if (existingNext?.classList.contains('gc-player-embed-host')) {
         existingNext.remove();
       }
 
+      // `md-img-wrapper` tells Noteriv's CodeMirror widget to ignore mousedown inside the host
       const host = document.createElement('div');
-      host.className = 'gc-player-embed-host';
+      host.className = 'gc-player-embed-host md-img-wrapper';
       host.setAttribute('contenteditable', 'false');
       audio.insertAdjacentElement('afterend', host);
 
@@ -268,6 +323,24 @@ export class GemAudioPlayerModule implements GemModule {
       });
     };
 
+    /** Also annotate Noteriv's broken/missing wikilink pills that point to deleted audio files. */
+    const annotateMissingAudioEmbeds = () => {
+      document
+        .querySelectorAll<HTMLElement>('.md-embed-wrapper:not([data-gc-missing-checked])')
+        .forEach((wrapper) => {
+          if (wrapper.querySelector('audio, .gc-player, .gc-player-embed-host')) return;
+          const text = (wrapper.textContent || '').trim();
+          if (!text || !isAudioPath(text)) return;
+          wrapper.dataset.gcMissingChecked = 'true';
+          wrapper.classList.add('gc-missing-audio-badge');
+          wrapper.title = `${text} — audio file is missing or was deleted`;
+          const note = document.createElement('span');
+          note.className = 'gc-missing-audio-tag';
+          note.textContent = ' (missing audio file)';
+          wrapper.append(note);
+        });
+    };
+
     const runScan = () => {
       this.scanTimer = null;
       if (!this.loaded) return;
@@ -277,6 +350,7 @@ export class GemAudioPlayerModule implements GemModule {
           'audio.md-embed-audio-player:not([data-gc-enhanced]), audio[data-local-media]:not([data-gc-enhanced])'
         )
         .forEach((audio) => tryEnhanceAudio(audio));
+      annotateMissingAudioEmbeds();
     };
 
     const scheduleScan = () => {
@@ -286,7 +360,6 @@ export class GemAudioPlayerModule implements GemModule {
 
     this.domObserver = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        // Ignore mutations inside our own mounted player containers
         if (m.target instanceof HTMLElement && m.target.closest('.gc-player, .gc-player-embed-host')) {
           continue;
         }
@@ -340,7 +413,6 @@ export class GemAudioPlayerModule implements GemModule {
     let tags: AudioTags | null = null;
     if (filePath.toLowerCase().endsWith('.mp3')) {
       try {
-        // Only decode the header prefix to read ID3 tags — instant even for multi-hour audiobooks
         const head = base64ToBytes(rawBinary, 16);
         const tagSize = getTagSize(head);
         if (tagSize !== null) {
@@ -371,7 +443,6 @@ export class GemAudioPlayerModule implements GemModule {
     filePath: string,
     existingSrc?: string
   ): Promise<GemPlayer | null> {
-    // Load companion .gems.json timings if present
     let timings: GemsTimingData | null = null;
     const gemsPath = filePath.replace(/\.[^.]+$/, '.gems.json');
     const gemsRaw = await ctx.vault.readText(gemsPath);
@@ -384,7 +455,7 @@ export class GemAudioPlayerModule implements GemModule {
       container.replaceChildren();
       const missing = document.createElement('div');
       missing.className = 'gc-player-deleted';
-      missing.textContent = `Audio file not found: ${filePath}`;
+      missing.textContent = `${filePath.split('/').pop() || filePath} is missing or was deleted.`;
       container.append(missing);
       return null;
     }
@@ -397,7 +468,7 @@ export class GemAudioPlayerModule implements GemModule {
       filePath,
       timings,
       details,
-      blobUrlToRevoke: null, // Managed by assetCache
+      blobUrlToRevoke: null,
       onRenamed: (oldPath) => {
         this.evictAsset(oldPath);
       },
