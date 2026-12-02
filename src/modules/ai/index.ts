@@ -37,14 +37,30 @@ export class GemAiModule implements GemModule {
       callback: () => {
         const selection = ctx.api.editor.getSelection().trim();
         if (!selection) {
-          ctx.api.ui.showNotice('GemCity AI: Select some text in a note first.', 3500);
+          ctx.notify('GemCity AI: Select some text in a note first.', 3500);
           return;
         }
-        ctx.api.ui.showNotice(
+        ctx.notify(
           `GemCity AI received ${selection.length} chars. Full chat panel arrives in Phase 4.`,
           4000
         );
       },
+    });
+
+    ctx.contextMenu.registerProvider('ai', ({ selection }) => {
+      if (!selection) return [];
+      return [
+        {
+          id: 'ai-send-selection',
+          label: '💎 Send to GemCity',
+          onClick: () => {
+            ctx.notify(
+              `GemCity AI received ${selection.length} chars. Full chat panel arrives in Phase 4.`,
+              4000
+            );
+          },
+        },
+      ];
     });
 
     this.loaded = true;
@@ -52,6 +68,7 @@ export class GemAiModule implements GemModule {
 
   unload(): void {
     if (!this.loaded) return;
+    this.ctx?.contextMenu.unregisterProvider('ai');
     this.ctx?.api.ui.removeSidebarPanel(PANEL_ID);
     this.ctx?.api.ui.removeCommand(CMD_SEND_SELECTION);
     this.ctx = null;

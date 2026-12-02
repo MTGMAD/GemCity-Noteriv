@@ -1,4 +1,5 @@
 import type { ActivePlayback, PluginAPI } from '../types';
+import type { EditorContextMenuManager } from './context-menu';
 import type { EventBus } from './event-bus';
 import type { ModuleManager } from './module-manager';
 import { showToast } from './notice';
@@ -14,7 +15,8 @@ export class PluginContext {
     readonly vault: VaultAdapter,
     readonly settings: SettingsStore,
     readonly events: EventBus,
-    readonly modules: ModuleManager
+    readonly modules: ModuleManager,
+    readonly contextMenu: EditorContextMenuManager
   ) {}
 
   notify(message: string, durationMs = 3500): void {

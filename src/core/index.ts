@@ -6,5 +6,6 @@ export * from './vault-adapter';
 export * from './settings-store';
 export * from './modal';
 export * from './notice';
+export * from './context-menu';
 export * from './module-manager';
 export * from './plugin-context';

@@ -301,6 +301,41 @@ async function runTests() {
     await plugin.onUnload();
   });
 
+  await test('right-clicking selected text in Noteriv editor injects Read selected, Export to audio, Read note, and Send to GemCity into .ctx-menu', async () => {
+    setupDom();
+    const { api, state } = createMockNoterivApi();
+    state.setSelection('Selected story paragraph.');
+
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    // Simulate Noteriv editor DOM
+    const editorEl = document.createElement('div');
+    editorEl.className = 'cm-editor';
+    const contentEl = document.createElement('div');
+    contentEl.className = 'cm-content';
+    editorEl.append(contentEl);
+    document.body.append(editorEl);
+
+    // Trigger right-click inside editor
+    contentEl.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+
+    // Simulate Noteriv rendering its native ContextMenu (.ctx-menu)
+    const ctxMenu = document.createElement('div');
+    ctxMenu.className = 'ctx-menu';
+    document.body.append(ctxMenu);
+
+    await flush();
+
+    const labels = Array.from(ctxMenu.querySelectorAll('.gc-ctx-item')).map((b) => b.textContent);
+    assert.ok(labels.some((l) => l.includes('GemCity: Read selected')), 'Should show Read selected');
+    assert.ok(labels.some((l) => l.includes('GemCity: Export to audio')), 'Should show Export to audio');
+    assert.ok(labels.some((l) => l.includes('GemCity: Read note')), 'Should show Read note');
+    assert.ok(labels.some((l) => l.includes('Send to GemCity')), 'Should show Send to GemCity');
+
+    await plugin.onUnload();
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

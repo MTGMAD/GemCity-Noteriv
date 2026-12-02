@@ -1,4 +1,5 @@
 import {
+  EditorContextMenuManager,
   EventBus,
   ModuleManager,
   PluginContext,
@@ -48,7 +49,6 @@ function updateStatusBar(ctx: PluginContext): void {
 }
 
 export async function onLoad(api: PluginAPI): Promise<void> {
-  // Guard against double-load without unload
   if (runtime) {
     await onUnload();
   }
@@ -60,13 +60,36 @@ export async function onLoad(api: PluginAPI): Promise<void> {
   const vault = new VaultAdapter(api);
   const settings = new SettingsStore(vault, events);
   const modules = new ModuleManager();
+  const contextMenu = new EditorContextMenuManager(api);
 
   modules.register(new GemAudioPlayerModule());
   modules.register(new GemTtsModule());
   modules.register(new GemAiModule());
 
-  const ctx = new PluginContext(api, vault, settings, events, modules);
+  const ctx = new PluginContext(api, vault, settings, events, modules, contextMenu);
   modules.attachContext(ctx);
+  contextMenu.start();
+
+  // Playback controls in right-click menu whenever audio (GemPlayer or GemTTS) is playing
+  contextMenu.registerProvider('playback', () => {
+    const active = ctx.activePlayback;
+    if (!active) return [];
+    return [
+      {
+        id: 'playback-toggle',
+        label: active.isPlaying() ? '⏸ GemCity: Pause audio' : '▶ GemCity: Resume audio',
+        onClick: () => {
+          if (active.isPlaying()) active.pause();
+          else active.resume();
+        },
+      },
+      {
+        id: 'playback-stop',
+        label: '■ GemCity: Stop audio',
+        onClick: () => active.stop(),
+      },
+    ];
+  });
 
   try {
     await settings.load();
@@ -115,6 +138,7 @@ export async function onUnload(): Promise<void> {
 
   current.ctx.activePlayback?.stop();
   await current.ctx.modules.unloadAll();
+  current.ctx.contextMenu.stop();
   current.ctx.api.ui.removeSettingsTab(SETTINGS_TAB_ID);
   current.ctx.api.ui.removeStatusBarItem(STATUS_BAR_ID);
   current.ctx.events.clear();

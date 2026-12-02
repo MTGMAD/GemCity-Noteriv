@@ -134,8 +134,15 @@ export async function exportSelectionToAudio(
 
   const placeholder = `> ⏳ GemCity: Exporting audio (${baseName})…`;
   const shouldInsert = options.insertIntoActiveNote !== false && noteContent !== null;
-  if (shouldInsert) {
-    ctx.api.editor.insertAtCursor(`\n${placeholder}\n`);
+  if (shouldInsert && noteContent !== null) {
+    const idx = rawText ? noteContent.indexOf(rawText) : -1;
+    if (idx >= 0) {
+      const lineStart = noteContent.lastIndexOf('\n', idx - 1) + 1;
+      const updated = `${noteContent.slice(0, lineStart)}${placeholder}\n${noteContent.slice(lineStart)}`;
+      ctx.api.editor.setContent(updated);
+    } else {
+      ctx.api.editor.insertAtCursor(`\n${placeholder}\n`);
+    }
   }
 
   ctx.notify('GemTTS: Exporting audio…', 3000);

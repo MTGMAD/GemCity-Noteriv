@@ -123,6 +123,43 @@ export class GemTtsModule implements GemModule {
       },
     });
 
+    // Right-click editor context menu items
+    ctx.contextMenu.registerProvider('tts', ({ selection }) => {
+      const items = [];
+      if (selection) {
+        items.push(
+          {
+            id: 'tts-read-selected',
+            label: '🔊 GemCity: Read selected',
+            onClick: () => this.readText(selection, 'notes', 'Selected text'),
+          },
+          {
+            id: 'tts-export-selected',
+            label: '⬇ GemCity: Export to audio',
+            onClick: async () => {
+              await this.exportText(selection, { insertIntoActiveNote: true });
+            },
+          }
+        );
+      }
+      items.push({
+        id: 'tts-read-note',
+        label: '📖 GemCity: Read note',
+        onClick: async () => {
+          const content = ctx.api.editor.getContent();
+          if (!content || !content.trim()) {
+            ctx.notify('GemTTS: Open a note with text first.', 3500);
+            return;
+          }
+          const label =
+            ctx.api.app.currentFile?.split('/').pop()?.replace(/\.(md|markdown)$/i, '') ||
+            'Current note';
+          await this.readText(content, 'notes', label);
+        },
+      });
+      return items;
+    });
+
     this.loaded = true;
   }
 
@@ -135,6 +172,7 @@ export class GemTtsModule implements GemModule {
       provider.unload?.();
     }
 
+    this.ctx?.contextMenu.unregisterProvider('tts');
     this.ctx?.api.ui.removeCommand(CMD_READ_SELECTION);
     this.ctx?.api.ui.removeCommand(CMD_READ_NOTE);
     this.ctx?.api.ui.removeCommand(CMD_EXPORT_AUDIO);
