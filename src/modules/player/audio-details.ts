@@ -60,16 +60,46 @@ export function describeAudio(
   return [about, reading].filter(Boolean);
 }
 
-/** Decode base64 (or data URL) to Uint8Array for ID3 parsing or Blob creation. */
-export function base64ToBytes(raw: string): Uint8Array {
+/** Decode base64 (or data URL) to Uint8Array. Optionally limit decoded bytes for fast header reads. */
+export function base64ToBytes(raw: string, maxBytes?: number): Uint8Array {
   const comma = raw.indexOf(',');
-  const b64 = raw.startsWith('data:') && comma >= 0 ? raw.slice(comma + 1) : raw;
-  const binary = atob(b64.replace(/\s+/g, ''));
+  let b64 = raw.startsWith('data:') && comma >= 0 ? raw.slice(comma + 1) : raw;
+  b64 = b64.replace(/\s+/g, '');
+  if (maxBytes !== undefined) {
+    // 4 base64 chars = 3 bytes; round up to multiple of 4
+    const maxChars = Math.ceil(maxBytes / 3) * 4;
+    if (b64.length > maxChars) {
+      b64 = b64.slice(0, maxChars);
+    }
+  }
+  const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+/**
+ * Convert a base64 string (or data URL) to an object URL using the browser's native
+ * C++ decoder via fetch(dataUrl) when available, avoiding main-thread stalls on large MP3s.
+ */
+export async function base64ToBlobUrl(
+  raw: string,
+  mime: string
+): Promise<{ src: string; revoke: string | null }> {
+  const dataUrl = raw.startsWith('data:') ? raw : `data:${mime};base64,${raw}`;
+  if (typeof fetch === 'function' && typeof URL.createObjectURL === 'function') {
+    try {
+      const res = await fetch(dataUrl);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      return { src: url, revoke: url };
+    } catch {
+      // Fallback below (e.g. jsdom without data: fetch)
+    }
+  }
+  return { src: dataUrl, revoke: null };
 }
 
 export function guessAudioMime(filePath: string): string {

@@ -126,7 +126,7 @@ async function runTests() {
     await plugin.onUnload();
   });
 
-  await test('native Noteriv <audio class="md-embed-audio-player"> is auto-enhanced and restored on unload', async () => {
+  await test('native Noteriv <audio class="md-embed-audio-player"> is hidden (not removed) and restored on unload', async () => {
     setupDom();
     const { api } = createMockNoterivApi({
       'GemCity/Audio/voice.mp3': buildTestTaggedMp3Base64(),
@@ -142,14 +142,16 @@ async function runTests() {
     wrapper.append(audio);
     document.body.append(wrapper);
 
-    await flush();
+    await new Promise((r) => setTimeout(r, 120));
 
-    assert.ok(wrapper.querySelector('.gc-player'), 'Native audio embed should be replaced by GemPlayer');
-    assert.equal(wrapper.querySelector('audio.md-embed-audio-player'), null);
+    assert.ok(wrapper.querySelector('.gc-player'), 'GemPlayer should be mounted as sibling');
+    assert.equal(wrapper.querySelectorAll('.gc-player-embed-host').length, 1, 'Should mount exactly once');
+    assert.ok(audio.classList.contains('gc-hidden-native-audio'), 'Native audio should be hidden, not removed');
 
     await plugin.onUnload();
 
-    assert.ok(wrapper.querySelector('audio.md-embed-audio-player'), 'Original audio element should be restored on unload');
+    assert.equal(wrapper.querySelector('.gc-player-embed-host'), null, 'Sibling host should be removed on unload');
+    assert.equal(audio.classList.contains('gc-hidden-native-audio'), false, 'Native audio should be visible again');
   });
 
   await test('file-delete event marks active GemPlayer as deleted immediately', async () => {

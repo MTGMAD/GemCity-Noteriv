@@ -20,7 +20,7 @@ const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
   { id: 'prompts', label: 'Prompt library' },
 ];
 
-export const PLUGIN_VERSION = '0.2.0';
+export const PLUGIN_VERSION = '0.2.1';
 
 /** Renders GemCity's tabbed settings view inside Noteriv's Settings tab container. */
 export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): () => void {
