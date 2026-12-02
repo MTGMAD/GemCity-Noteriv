@@ -1,0 +1,32 @@
+{
+  "name": "gemcity-noteriv",
+  "version": "0.1.0",
+  "description": "All-in-one modular companion for Noteriv: multi-model AI chat, GemTTS text-to-speech, and GemAudio Player.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "lint": "eslint src --max-warnings 0",
+    "test": "node tests/run.mjs",
+    "package": "npm run build && node scripts/package-noteriv.mjs"
+  },
+  "keywords": [
+    "noteriv",
+    "plugin",
+    "ai",
+    "tts",
+    "audio-player",
+    "openrouter"
+  ],
+  "author": "MTGMAD",
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.24.2",
+    "eslint": "^9.18.0",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.20.0"
+  }
+}

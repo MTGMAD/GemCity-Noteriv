@@ -1,0 +1,13 @@
+{
+  "id": "gemcity",
+  "name": "GemCity",
+  "version": "0.1.0",
+  "description": "All-in-one modular companion for Noteriv: multi-model AI chat, GemTTS text-to-speech, and GemAudio Player.",
+  "author": "MTGMAD",
+  "authorUrl": "https://github.com/MTGMAD",
+  "minAppVersion": "1.3.0",
+  "main": "main.js",
+  "codeBlockLanguages": [
+    "gemplayer"
+  ]
+}
