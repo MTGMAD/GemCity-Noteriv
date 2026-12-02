@@ -602,6 +602,18 @@ export class GemPlayer {
     }
 
     this.switchingSpeed = true;
+    const finishSwitch = () => {
+      if (!this.switchingSpeed) return;
+      this.switchingSpeed = false;
+      const playing = !this.audioEl.paused;
+      this.playBtn.textContent = playing ? '⏸' : '▶';
+      this.playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+      if (playing) {
+        this.registerActivePlayback();
+        this.startVisualizer();
+      }
+    };
+
     try {
       this.audioEl.pause();
       this.audioEl.defaultPlaybackRate = rate;
@@ -609,24 +621,15 @@ export class GemPlayer {
       if (Number.isFinite(savedTime) && savedTime > 0) {
         this.audioEl.currentTime = savedTime;
       }
+      this.audioEl.addEventListener('playing', finishSwitch, { once: true });
+      window.setTimeout(finishSwitch, 300);
+
       const p = this.audioEl.play();
-      if (p && typeof p.then === 'function') {
-        void p
-          .then(() => {
-            this.switchingSpeed = false;
-            this.playBtn.textContent = '⏸';
-            this.playBtn.setAttribute('aria-label', 'Pause');
-          })
-          .catch(() => {
-            this.switchingSpeed = false;
-            this.playBtn.textContent = '▶';
-            this.playBtn.setAttribute('aria-label', 'Play');
-          });
-      } else {
-        this.switchingSpeed = false;
+      if (p && typeof p.catch === 'function') {
+        void p.catch(() => finishSwitch());
       }
     } catch {
-      this.switchingSpeed = false;
+      finishSwitch();
     }
   }
 
@@ -702,26 +705,28 @@ export class GemPlayer {
   }
 
   private registerActivePlayback(): void {
-    const label = this.filePath.split('/').pop() || 'Audio';
-    const bridge: ActivePlayback = {
-      type: 'gemplayer',
-      label,
-      pause: () => this.pause(),
-      resume: () => this.start(),
-      stop: () => this.stop(),
-      skipForward: (s) => this.skipForward(s),
-      skipBackward: (s) => this.skipBackward(s),
-      isPlaying: () => !this.audioEl.paused,
-      isPaused: () => this.audioEl.paused && this.audioEl.currentTime > 0,
-    };
-    this.activeBridge = bridge;
-    this.ctx.setActivePlayback(bridge);
+    if (!this.activeBridge) {
+      const getLabel = () => this.filePath.split('/').pop() || 'Audio';
+      this.activeBridge = {
+        type: 'gemplayer',
+        get label() {
+          return getLabel();
+        },
+        pause: () => this.pause(),
+        resume: () => this.start(),
+        stop: () => this.stop(),
+        skipForward: (s) => this.skipForward(s),
+        skipBackward: (s) => this.skipBackward(s),
+        isPlaying: () => !this.audioEl.paused,
+        isPaused: () => this.audioEl.paused && this.audioEl.currentTime > 0,
+      };
+    }
+    this.ctx.setActivePlayback(this.activeBridge);
   }
 
   private unregisterActivePlayback(): void {
     if (this.activeBridge) {
       this.ctx.clearActivePlayback(this.activeBridge);
-      this.activeBridge = null;
     }
   }
 

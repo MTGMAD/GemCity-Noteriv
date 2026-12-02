@@ -364,6 +364,70 @@ async function runTests() {
     await plugin.onUnload();
   });
 
+  await test('Play -> Pause -> Play resumes cleanly without stopping itself or resetting currentTime', async () => {
+    setupDom();
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/resume.mp3': buildTestTaggedMp3Base64(),
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    const el = document.createElement('div');
+    document.body.append(el);
+    state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/resume.mp3', el, {
+      source: 'GemCity/Audio/resume.mp3',
+      language: 'gemplayer',
+      sourcePath: 'Note.md',
+    });
+    await flush();
+
+    const audio = el.querySelector('audio');
+    assert.ok(audio, 'Audio element should be mounted');
+
+    // Simulate real HTMLMediaElement play/pause state machine in jsdom
+    let isPaused = true;
+    let time = 0;
+    Object.defineProperty(audio, 'paused', { get: () => isPaused, configurable: true });
+    Object.defineProperty(audio, 'currentTime', {
+      get: () => time,
+      set: (v) => { time = v; },
+      configurable: true,
+    });
+    audio.play = () => {
+      isPaused = false;
+      audio.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    };
+    audio.pause = () => {
+      isPaused = true;
+      audio.dispatchEvent(new Event('pause'));
+    };
+
+    const playBtn = el.querySelector('.gc-player-play-btn');
+
+    // 1. First Play
+    playBtn.click();
+    assert.equal(isPaused, false, 'First click should play');
+    assert.equal(playBtn.textContent, '⏸');
+
+    // Advance playback position
+    time = 12.5;
+
+    // 2. Pause
+    playBtn.click();
+    assert.equal(isPaused, true, 'Second click should pause');
+    assert.equal(time, 12.5, 'Pause must preserve currentTime');
+    assert.equal(playBtn.textContent, '▶');
+
+    // 3. Play again (resume) — MUST NOT stop itself or reset currentTime to 0!
+    playBtn.click();
+    assert.equal(isPaused, false, 'Third click (resume) MUST stay playing and never stop itself');
+    assert.equal(time, 12.5, 'Resume must keep currentTime at 12.5s (not reset to 0)');
+    assert.equal(playBtn.textContent, '⏸');
+
+    await plugin.onUnload();
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }
