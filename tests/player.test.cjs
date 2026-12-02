@@ -148,6 +148,15 @@ async function runTests() {
     assert.equal(wrapper.querySelectorAll('.gc-player-embed-host').length, 1, 'Should mount exactly once');
     assert.ok(audio.classList.contains('gc-hidden-native-audio'), 'Native audio should be hidden, not removed');
 
+    // Clicking inside GemPlayer must NOT bubble to parent editor (which collapses Live Preview widgets)
+    let bubbled = 0;
+    wrapper.addEventListener('mousedown', () => { bubbled++; });
+    wrapper.addEventListener('click', () => { bubbled++; });
+    const playBtn = wrapper.querySelector('.gc-player-play-btn');
+    playBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    playBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    assert.equal(bubbled, 0, 'Mouse/click events inside GemPlayer must not bubble to CodeMirror');
+
     await plugin.onUnload();
 
     assert.equal(wrapper.querySelector('.gc-player-embed-host'), null, 'Sibling host should be removed on unload');

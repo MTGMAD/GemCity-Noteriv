@@ -81,24 +81,26 @@ export function base64ToBytes(raw: string, maxBytes?: number): Uint8Array {
 }
 
 /**
- * Convert a base64 string (or data URL) to an object URL using the browser's native
- * C++ decoder via fetch(dataUrl) when available, avoiding main-thread stalls on large MP3s.
+ * Convert a base64 string (or data URL) to a real `blob:` object URL (matching Noteriv's
+ * native media loader). WebKitGTK/GStreamer on Linux requires `blob:` URLs rather than
+ * `data:` URLs for reliable audio playback and duration metadata.
  */
 export async function base64ToBlobUrl(
   raw: string,
   mime: string
 ): Promise<{ src: string; revoke: string | null }> {
-  const dataUrl = raw.startsWith('data:') ? raw : `data:${mime};base64,${raw}`;
-  if (typeof fetch === 'function' && typeof URL.createObjectURL === 'function') {
+  if (typeof Blob !== 'undefined' && typeof URL.createObjectURL === 'function') {
     try {
-      const res = await fetch(dataUrl);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const bytes = base64ToBytes(raw);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: mime }));
       return { src: url, revoke: url };
     } catch {
-      // Fallback below (e.g. jsdom without data: fetch)
+      // Fallback below
     }
   }
+  const dataUrl = raw.startsWith('data:') ? raw : `data:${mime};base64,${raw}`;
   return { src: dataUrl, revoke: null };
 }
 

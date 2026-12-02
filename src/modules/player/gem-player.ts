@@ -9,7 +9,7 @@ import {
 import type { ActivePlayback, GemsTimingData } from '../../types';
 
 const WARM_UP_SECONDS = 0.3;
-const MIXER_WAIT_MS = 1500;
+const MIXER_WAIT_MS = 600;
 const FADE_IN_SECONDS = 0.02;
 
 const SPEED_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
@@ -86,11 +86,15 @@ export class GemPlayer {
     this.onDeletedCb = options.onDeleted;
 
     this.audioEl = new Audio();
-    this.audioEl.src = options.audioSrc;
+    if (/^https?:\/\//i.test(options.audioSrc)) {
+      this.audioEl.crossOrigin = 'anonymous';
+    }
     this.audioEl.preload = 'metadata';
-    this.audioEl.crossOrigin = 'anonymous';
+    this.audioEl.style.display = 'none';
+    this.audioEl.src = options.audioSrc;
 
     this.buildUI();
+    this.container.append(this.audioEl);
     this.wireAudioEvents();
   }
 
@@ -148,6 +152,13 @@ export class GemPlayer {
   private buildUI(): void {
     this.container.replaceChildren();
     this.container.classList.add('gc-player');
+    this.container.setAttribute('contenteditable', 'false');
+
+    // Prevent clicks/drags inside GemPlayer from bubbling into CodeMirror Live Preview,
+    // which would otherwise move the cursor onto the ![[...]] line and collapse the widget.
+    for (const evtName of ['mousedown', 'pointerdown', 'click', 'dblclick', 'touchstart'] as const) {
+      this.container.addEventListener(evtName, (e) => e.stopPropagation());
+    }
 
     // Title row
     const titleRow = document.createElement('div');
@@ -301,6 +312,7 @@ export class GemPlayer {
       const handler = (evt: MouseEvent) => {
         if (!gainWrap.contains(evt.target as Node)) setGainOpen(false);
       };
+      this.container.addEventListener('mousedown', handler);
       document.addEventListener('mousedown', handler);
       this.gainOutsideHandler = handler;
     };
@@ -777,6 +789,7 @@ export class GemPlayer {
 
   private stopGainOutsideClick(): void {
     if (!this.gainOutsideHandler) return;
+    this.container.removeEventListener('mousedown', this.gainOutsideHandler);
     document.removeEventListener('mousedown', this.gainOutsideHandler);
     this.gainOutsideHandler = null;
   }
