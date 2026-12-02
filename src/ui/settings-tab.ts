@@ -1,14 +1,11 @@
 import { asyncHandler, confirmAction, type PluginContext } from '../core';
 import type {
-  AudioControlsVisibility,
-  ChunkStrategy,
   ClockFormat,
-  LocalTtsMode,
   ModuleId,
   ReasoningLevel,
-  SpeechProviderId,
   VisionImageQuality,
 } from '../types';
+import { renderTtsSettingsSection } from './tts-settings';
 
 type TabId = 'general' | 'player' | 'tts' | 'ai' | 'prompts';
 
@@ -20,7 +17,7 @@ const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
   { id: 'prompts', label: 'Prompt library' },
 ];
 
-export const PLUGIN_VERSION = '0.2.6';
+export const PLUGIN_VERSION = '0.3.0';
 
 /** Renders GemCity's tabbed settings view inside Noteriv's Settings tab container. */
 export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): () => void {
@@ -300,137 +297,14 @@ function renderTtsSection(
   ctx: PluginContext,
   redraw: () => void
 ): void {
-  const settings = ctx.settings.get();
-  if (!settings.modules.gemTts) {
-    parent.append(createBanner('GemTTS is currently disabled. Enable it in General & modules.'));
-  }
-
-  parent.append(
-    createSelectSetting<SpeechProviderId>(
-      'Speech provider for notes',
-      'Voice service used when reading notes aloud.',
-      settings.speechProvider,
-      [
-        { value: 'openrouter', label: 'OpenRouter' },
-        { value: 'openai', label: 'OpenAI' },
-        { value: 'local', label: 'Local (offline / self-hosted)' },
-      ],
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.speechProvider = val;
-        });
-        redraw();
-      })
-    ),
-    createSelectSetting<LocalTtsMode>(
-      'Local TTS engine',
-      'Use built-in system voices offline or connect to a local OpenAI-compatible TTS server (e.g., Kokoro / Pocket TTS).',
-      settings.speechLocal.mode,
-      [
-        { value: 'browser', label: 'System / Web Speech (offline, zero setup)' },
-        { value: 'server', label: 'Local TTS HTTP server (OpenAI-compatible)' },
-      ],
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.speechLocal.mode = val;
-        });
-        redraw();
-      })
-    )
-  );
-
-  if (settings.speechLocal.mode === 'server') {
-    parent.append(
-      createTextSetting(
-        'Local TTS server URL',
-        'Base URL of your local OpenAI-compatible speech endpoint.',
-        settings.speechLocal.serverUrl,
-        asyncHandler(async (val) => {
-          await ctx.settings.update((s) => {
-            s.speechLocal.serverUrl = val.trim();
-          });
-        })
-      )
-    );
-  }
-
-  parent.append(
-    createRangeSetting(
-      'Speech speed',
-      'Playback speed multiplier (0.25x to 4.0x).',
-      settings.ttsSpeed,
-      0.25,
-      4.0,
-      0.05,
-      (v) => `${v.toFixed(2)}x`,
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.ttsSpeed = val;
-        });
-      })
-    ),
-    createToggleSetting(
-      'Read new AI answers automatically',
-      'Automatically speak AI responses aloud when they finish streaming.',
-      settings.autoReadAnswers,
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.autoReadAnswers = val;
-        });
-      })
-    ),
-    createToggleSetting(
-      'Read-along highlighting',
-      'Highlight text as it is spoken aloud.',
-      settings.readAlongEnabled,
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.readAlongEnabled = val;
-        });
-      })
-    ),
-    createSelectSetting<AudioControlsVisibility>(
-      'Audio controls toolbar',
-      'When to display the floating playback controls.',
-      settings.audioControlsVisibility,
-      [
-        { value: 'while-playing', label: 'While playing' },
-        { value: 'always', label: 'Always' },
-        { value: 'never', label: 'Never' },
-      ],
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.audioControlsVisibility = val;
-        });
-      })
-    ),
-    createSelectSetting<ChunkStrategy>(
-      'Text chunking strategy',
-      'How long text is split before synthesis.',
-      settings.ttsChunkStrategy,
-      [
-        { value: 'sentence', label: 'Sentence' },
-        { value: 'paragraph', label: 'Paragraph' },
-        { value: 'word', label: 'Word' },
-        { value: 'none', label: 'None' },
-      ],
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.ttsChunkStrategy = val;
-        });
-      })
-    ),
-    createToggleSetting(
-      'Enable audio cache',
-      'Cache synthesized audio chunks locally to avoid re-generating repeated text.',
-      settings.ttsCacheEnabled,
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.ttsCacheEnabled = val;
-        });
-      })
-    )
-  );
+  renderTtsSettingsSection(parent, ctx, redraw, {
+    createBanner,
+    createRow,
+    createToggleSetting,
+    createTextSetting,
+    createSelectSetting,
+    createRangeSetting,
+  });
 }
 
 function renderAiSection(parent: HTMLElement, ctx: PluginContext): void {

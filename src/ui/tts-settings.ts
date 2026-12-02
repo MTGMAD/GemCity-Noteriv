@@ -1,0 +1,582 @@
+import { asyncHandler, getErrorMessage, Modal, type PluginContext } from '../core';
+import type { GemTtsModule } from '../modules/tts';
+import {
+  describeSpeechPrice,
+  fetchOpenRouterSpeechModels,
+  pickDefaultOpenRouterVoice,
+} from '../modules/tts/providers/openrouter';
+import type {
+  AudioControlsVisibility,
+  ChunkStrategy,
+  LocalTtsMode,
+  SpeechModelInfo,
+  SpeechProviderId,
+  SpeechUse,
+} from '../types';
+
+const SAMPLE_TEXT = 'Hello from GemCity for Noteriv. This is how your selected voice sounds.';
+
+export interface TtsSettingHelpers {
+  createBanner: (text: string) => HTMLDivElement;
+  createRow: (label: string, description: string) => { row: HTMLDivElement; control: HTMLDivElement };
+  createToggleSetting: (
+    label: string,
+    description: string,
+    value: boolean,
+    onChange: (checked: boolean) => void
+  ) => HTMLDivElement;
+  createTextSetting: (
+    label: string,
+    description: string,
+    value: string,
+    onChange: (value: string) => void,
+    secret?: boolean
+  ) => HTMLDivElement;
+  createSelectSetting: <T extends string>(
+    label: string,
+    description: string,
+    value: T,
+    options: ReadonlyArray<{ value: T; label: string }>,
+    onChange: (value: T) => void
+  ) => HTMLDivElement;
+  createRangeSetting: (
+    label: string,
+    description: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    format: (v: number) => string,
+    onChange: (value: number) => void
+  ) => HTMLDivElement;
+}
+
+function getTtsModule(ctx: PluginContext): GemTtsModule | null {
+  const mod = ctx.modules.get('gemTts');
+  return mod && mod.isLoaded() ? (mod as GemTtsModule) : null;
+}
+
+export function renderTtsSettingsSection(
+  parent: HTMLElement,
+  ctx: PluginContext,
+  redraw: () => void,
+  ui: TtsSettingHelpers
+): void {
+  const settings = ctx.settings.get();
+  const tts = getTtsModule(ctx);
+
+  if (!settings.modules.gemTts) {
+    parent.append(ui.createBanner('GemTTS is currently disabled. Enable it in General & modules.'));
+  }
+
+  // ── 1. Primary Voice (Notes) ──────────────────────────────────────────────
+  const notesHeading = document.createElement('h3');
+  notesHeading.className = 'gc-section-title';
+  notesHeading.textContent = 'Voice for notes';
+  parent.append(notesHeading);
+
+  parent.append(
+    ui.createSelectSetting<SpeechProviderId>(
+      'Speech provider',
+      'Voice service used when reading notes aloud.',
+      settings.speechProvider,
+      [
+        { value: 'openrouter', label: 'OpenRouter' },
+        { value: 'openai', label: 'OpenAI' },
+        { value: 'local', label: 'Local (offline / self-hosted)' },
+      ],
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.speechProvider = val;
+        });
+        redraw();
+      })
+    )
+  );
+
+  // Voice picker + Test voice button
+  if (tts) {
+    const speaker = tts.getSpeaker('notes');
+    const problem = speaker.provider.getProblem();
+    if (problem) {
+      parent.append(ui.createBanner(problem));
+    }
+
+    const voices = speaker.provider.getVoices();
+    const voiceRow = ui.createRow('Voice', `Active provider: ${speaker.provider.label} (${speaker.provider.getModelLabel()})`);
+
+    if (voices.length > 0) {
+      const sel = document.createElement('select');
+      sel.className = 'gc-select';
+      sel.setAttribute('aria-label', 'Notes voice');
+      for (const v of voices) {
+        const opt = document.createElement('option');
+        opt.value = v.id;
+        opt.textContent = v.label;
+        if (v.id === speaker.voice) opt.selected = true;
+        sel.append(opt);
+      }
+      sel.addEventListener(
+        'change',
+        asyncHandler(async () => {
+          await tts.setSpeakerVoice('notes', sel.value);
+        })
+      );
+      voiceRow.control.append(sel);
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'gc-input';
+      inp.value = speaker.voice;
+      inp.placeholder = 'Enter voice ID';
+      inp.setAttribute('aria-label', 'Notes voice ID');
+      inp.addEventListener(
+        'change',
+        asyncHandler(async () => {
+          await tts.setSpeakerVoice('notes', inp.value.trim());
+        })
+      );
+      voiceRow.control.append(inp);
+    }
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'gc-btn';
+    testBtn.textContent = '▶ Test';
+    testBtn.addEventListener(
+      'click',
+      asyncHandler(async () => {
+        await tts.readText(SAMPLE_TEXT, 'notes', 'Voice test');
+      })
+    );
+    voiceRow.control.append(testBtn);
+    parent.append(voiceRow.row);
+  }
+
+  // ── 2. Provider-Specific Configuration ───────────────────────────────────
+  const provHeading = document.createElement('h3');
+  provHeading.className = 'gc-section-title';
+  provHeading.textContent = 'Provider settings';
+  parent.append(provHeading);
+
+  // OpenRouter Speech Model Browser
+  const orModel = settings.speechOpenRouter.model;
+  const orDesc = [
+    describeSpeechPrice(orModel),
+    orModel.voices.length > 0 ? `${orModel.voices.length} voices` : 'voice list not published',
+  ].join(' · ');
+  const orRow = ui.createRow(`OpenRouter speech model: ${orModel.name}`, orDesc);
+  const chooseOrBtn = document.createElement('button');
+  chooseOrBtn.type = 'button';
+  chooseOrBtn.className = 'gc-btn gc-btn-primary';
+  chooseOrBtn.textContent = 'Choose model…';
+  chooseOrBtn.addEventListener(
+    'click',
+    asyncHandler(async () => {
+      chooseOrBtn.disabled = true;
+      chooseOrBtn.textContent = 'Loading…';
+      try {
+        const models = await fetchOpenRouterSpeechModels();
+        openSpeechModelModal(models, (picked) => {
+          void ctx.settings
+            .update((s) => {
+              const currentVoice = s.speechOpenRouter.voice;
+              s.speechOpenRouter = {
+                model: picked,
+                voice: picked.voices.includes(currentVoice)
+                  ? currentVoice
+                  : pickDefaultOpenRouterVoice(picked),
+              };
+            })
+            .then(() => {
+              ctx.notify(`OpenRouter speech model set to ${picked.name}.`, 3000);
+              redraw();
+            });
+        });
+      } catch (error: unknown) {
+        ctx.notify(`Could not load OpenRouter speech models: ${getErrorMessage(error)}`, 5000);
+      } finally {
+        chooseOrBtn.disabled = false;
+        chooseOrBtn.textContent = 'Choose model…';
+      }
+    })
+  );
+  orRow.control.append(chooseOrBtn);
+  parent.append(orRow.row);
+
+  // OpenAI TTS model
+  parent.append(
+    ui.createSelectSetting(
+      'OpenAI TTS model',
+      'Model used whenever OpenAI is chosen as speech provider.',
+      settings.ttsModel,
+      [
+        { value: 'tts-1', label: 'TTS-1 (faster)' },
+        { value: 'tts-1-hd', label: 'TTS-1-HD (higher quality)' },
+        { value: 'gpt-4o-mini-tts', label: 'GPT-4o mini TTS (lowest cost)' },
+      ],
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.ttsModel = val;
+        });
+        redraw();
+      })
+    )
+  );
+
+  // Local TTS mode + server configuration
+  parent.append(
+    ui.createSelectSetting<LocalTtsMode>(
+      'Local TTS engine',
+      'Use offline System Speech (zero setup) or a local OpenAI-compatible TTS HTTP server (supports MP3 export).',
+      settings.speechLocal.mode,
+      [
+        { value: 'browser', label: 'System / Web Speech (offline, zero setup)' },
+        { value: 'server', label: 'Local TTS HTTP server (OpenAI-compatible)' },
+      ],
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.speechLocal.mode = val;
+        });
+        redraw();
+      })
+    )
+  );
+
+  if (settings.speechLocal.mode === 'server') {
+    parent.append(
+      ui.createTextSetting(
+        'Local TTS server URL',
+        'Base URL of your local OpenAI-compatible speech endpoint (e.g. http://127.0.0.1:8880/v1).',
+        settings.speechLocal.serverUrl,
+        asyncHandler(async (val) => {
+          await ctx.settings.update((s) => {
+            s.speechLocal.serverUrl = val.trim();
+          });
+        })
+      ),
+      ui.createTextSetting(
+        'Local TTS model',
+        'Model identifier sent to your local server (e.g. kokoro).',
+        settings.speechLocal.serverModel,
+        asyncHandler(async (val) => {
+          await ctx.settings.update((s) => {
+            s.speechLocal.serverModel = val.trim() || 'kokoro';
+          });
+        })
+      ),
+      ui.createTextSetting(
+        'Local TTS API key (optional)',
+        'Only needed if your local TTS server requires Bearer authentication.',
+        settings.speechLocal.serverApiKey,
+        asyncHandler(async (val) => {
+          await ctx.settings.update((s) => {
+            s.speechLocal.serverApiKey = val.trim();
+          });
+        }),
+        true
+      )
+    );
+  }
+
+  // ── 3. Per-Use Voice Overrides (AI Answers & Audio Exports) ──────────────
+  const usesHeading = document.createElement('h3');
+  usesHeading.className = 'gc-section-title';
+  usesHeading.textContent = 'Separate voices for AI answers & audio exports';
+  parent.append(usesHeading);
+
+  renderUseOverride(parent, ctx, tts, 'answers', 'AI answers voice', 'Voice used when reading AI chat replies.', redraw, ui);
+  renderUseOverride(parent, ctx, tts, 'files', 'Audio exports voice', 'Voice used when exporting notes/selections to MP3.', redraw, ui);
+
+  // ── 4. Playback, Read-Along & Chunking ───────────────────────────────────
+  const playHeading = document.createElement('h3');
+  playHeading.className = 'gc-section-title';
+  playHeading.textContent = 'Playback & chunking';
+  parent.append(playHeading);
+
+  parent.append(
+    ui.createRangeSetting(
+      'Speech speed',
+      'Default playback and export speed multiplier (0.25x to 4.0x).',
+      settings.ttsSpeed,
+      0.25,
+      4.0,
+      0.05,
+      (v) => `${v.toFixed(2)}x`,
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.ttsSpeed = val;
+        });
+      })
+    ),
+    ui.createToggleSetting(
+      'Read new AI answers automatically',
+      'Automatically speak AI responses aloud when they finish streaming.',
+      settings.autoReadAnswers,
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.autoReadAnswers = val;
+        });
+      })
+    ),
+    ui.createToggleSetting(
+      'Read-along text strip',
+      'Show the currently spoken text live in the floating audio toolbar.',
+      settings.readAlongEnabled,
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.readAlongEnabled = val;
+        });
+      })
+    ),
+    ui.createSelectSetting<AudioControlsVisibility>(
+      'Audio controls toolbar',
+      'When to display the floating playback controls.',
+      settings.audioControlsVisibility,
+      [
+        { value: 'while-playing', label: 'While playing' },
+        { value: 'always', label: 'Always' },
+        { value: 'never', label: 'Never' },
+      ],
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.audioControlsVisibility = val;
+        });
+      })
+    ),
+    ui.createSelectSetting<ChunkStrategy>(
+      'Text chunking strategy',
+      'How long text is split before synthesis.',
+      settings.ttsChunkStrategy,
+      [
+        { value: 'sentence', label: 'Sentence' },
+        { value: 'paragraph', label: 'Paragraph' },
+        { value: 'word', label: 'Word' },
+        { value: 'none', label: 'None' },
+      ],
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.ttsChunkStrategy = val;
+        });
+      })
+    ),
+    ui.createRangeSetting(
+      'Max chunk size',
+      'Maximum characters per synthesis request (capped by provider limit).',
+      settings.ttsMaxChunkSize,
+      200,
+      4096,
+      100,
+      (v) => `${Math.round(v)} chars`,
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.ttsMaxChunkSize = Math.round(val);
+        });
+      })
+    )
+  );
+
+  // ── 5. Audio Cache ───────────────────────────────────────────────────────
+  const cacheHeading = document.createElement('h3');
+  cacheHeading.className = 'gc-section-title';
+  cacheHeading.textContent = 'Audio cache';
+  parent.append(cacheHeading);
+
+  parent.append(
+    ui.createToggleSetting(
+      'Enable audio cache',
+      'Cache synthesized audio chunks in memory to avoid re-paying for repeated text.',
+      settings.ttsCacheEnabled,
+      asyncHandler(async (val) => {
+        await ctx.settings.update((s) => {
+          s.ttsCacheEnabled = val;
+        });
+        redraw();
+      })
+    )
+  );
+
+  if (settings.ttsCacheEnabled) {
+    parent.append(
+      ui.createRangeSetting(
+        'Max cache size',
+        'Maximum memory used by cached speech audio.',
+        settings.ttsCacheMaxSize,
+        10,
+        250,
+        10,
+        (v) => `${Math.round(v)} MB`,
+        asyncHandler(async (val) => {
+          await ctx.settings.update((s) => {
+            s.ttsCacheMaxSize = Math.round(val);
+          });
+        })
+      )
+    );
+
+    if (tts) {
+      const stats = tts.getCacheStats();
+      const mb = (stats.bytes / (1024 * 1024)).toFixed(2);
+      const cacheRow = ui.createRow(
+        'Clear speech cache',
+        `${stats.entries} cached chunk(s) (${mb} MB) · ${stats.hits} hits / ${stats.misses} misses`
+      );
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'gc-btn';
+      clearBtn.textContent = 'Clear cache';
+      clearBtn.addEventListener('click', () => {
+        tts.clearCache();
+        ctx.notify('GemTTS audio cache cleared.', 2500);
+        redraw();
+      });
+      cacheRow.control.append(clearBtn);
+      parent.append(cacheRow.row);
+    }
+  }
+}
+
+function renderUseOverride(
+  parent: HTMLElement,
+  ctx: PluginContext,
+  tts: GemTtsModule | null,
+  use: Exclude<SpeechUse, 'notes'>,
+  label: string,
+  description: string,
+  redraw: () => void,
+  ui: TtsSettingHelpers
+): void {
+  const settings = ctx.settings.get();
+  const choice = settings.speechUses[use];
+
+  const row = ui.createRow(label, description);
+
+  const provSelect = document.createElement('select');
+  provSelect.className = 'gc-select';
+  provSelect.style.minWidth = '150px';
+  provSelect.setAttribute('aria-label', `${label} provider`);
+  const provOptions: ReadonlyArray<{ value: SpeechProviderId | ''; label: string }> = [
+    { value: '', label: 'Same as notes' },
+    { value: 'openrouter', label: 'OpenRouter' },
+    { value: 'openai', label: 'OpenAI' },
+    { value: 'local', label: 'Local' },
+  ];
+  for (const opt of provOptions) {
+    const el = document.createElement('option');
+    el.value = opt.value;
+    el.textContent = opt.label;
+    if (opt.value === choice.provider) el.selected = true;
+    provSelect.append(el);
+  }
+  provSelect.addEventListener(
+    'change',
+    asyncHandler(async () => {
+      const nextProv = provSelect.value as SpeechProviderId | '';
+      await ctx.settings.update((s) => {
+        s.speechUses[use] = { provider: nextProv, voice: '' };
+      });
+      redraw();
+    })
+  );
+  row.control.append(provSelect);
+
+  if (choice.provider && tts) {
+    const speaker = tts.getSpeaker(use);
+    const voices = speaker.provider.getVoices();
+    if (voices.length > 0) {
+      const voiceSelect = document.createElement('select');
+      voiceSelect.className = 'gc-select';
+      voiceSelect.style.minWidth = '150px';
+      voiceSelect.setAttribute('aria-label', `${label} voice`);
+      for (const v of voices) {
+        const el = document.createElement('option');
+        el.value = v.id;
+        el.textContent = v.label;
+        if (v.id === speaker.voice) el.selected = true;
+        voiceSelect.append(el);
+      }
+      voiceSelect.addEventListener(
+        'change',
+        asyncHandler(async () => {
+          await tts.setSpeakerVoice(use, voiceSelect.value);
+        })
+      );
+      row.control.append(voiceSelect);
+    }
+  }
+
+  parent.append(row.row);
+}
+
+function openSpeechModelModal(
+  models: SpeechModelInfo[],
+  onSelect: (model: SpeechModelInfo) => void
+): void {
+  const modal = new Modal({ title: 'Choose OpenRouter speech model', width: 580 });
+
+  const search = document.createElement('input');
+  search.type = 'text';
+  search.className = 'gc-input';
+  search.style.width = '100%';
+  search.placeholder = 'Search speech models (lowest price first)…';
+
+  const list = document.createElement('div');
+  list.className = 'gc-model-picker-list';
+
+  const renderList = (query: string) => {
+    list.replaceChildren();
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? models.filter(
+          (m) => m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
+        )
+      : models;
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'gc-setting-desc';
+      empty.style.padding = '16px';
+      empty.textContent = 'No matching speech models found.';
+      list.append(empty);
+      return;
+    }
+
+    for (const model of filtered) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'gc-model-picker-item';
+
+      const title = document.createElement('div');
+      title.className = 'gc-model-picker-name';
+      title.textContent = model.name;
+
+      const meta = document.createElement('div');
+      meta.className = 'gc-model-picker-meta';
+      const voicesLabel =
+        model.voices.length > 0 ? `${model.voices.length} voices` : 'voices not listed';
+      meta.textContent = `${describeSpeechPrice(model)} · ${voicesLabel} · ${model.formats.join('/')}`;
+
+      item.append(title, meta);
+      item.addEventListener('click', () => {
+        onSelect(model);
+        modal.close();
+      });
+      list.append(item);
+    }
+  };
+
+  search.addEventListener('input', () => renderList(search.value));
+  renderList('');
+
+  modal.bodyEl.append(search, list);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'gc-btn';
+  closeBtn.textContent = 'Cancel';
+  closeBtn.addEventListener('click', () => modal.close());
+  modal.footerEl.append(closeBtn);
+
+  modal.open();
+  window.setTimeout(() => search.focus(), 0);
+}
