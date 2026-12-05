@@ -163,7 +163,11 @@ export class LocalWasmRuntime {
     // Evaluate the UMD bundle in an isolated function scope so it does not pollute globals
     const loadFn = new Function(`${ortJs}\nreturn typeof ort !== 'undefined' ? ort : null;`) as () => unknown;
     const ortCandidate = loadFn();
-    if (!isRecord(ortCandidate) || !isRecord(ortCandidate.env) || !isRecord(ortCandidate.InferenceSession)) {
+    const infSession = isRecord(ortCandidate) ? ortCandidate.InferenceSession : null;
+    const hasCreate =
+      (typeof infSession === 'function' || isRecord(infSession)) &&
+      typeof (infSession as { create?: unknown }).create === 'function';
+    if (!isRecord(ortCandidate) || !isRecord(ortCandidate.env) || !hasCreate) {
       throw new Error('Could not initialize local ONNX Runtime Web.');
     }
 
@@ -171,7 +175,7 @@ export class LocalWasmRuntime {
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.proxy = false;
     ort.env.wasm.wasmPaths = { mjs: mjsUrl, wasm: wasmUrl };
-    ort.env.wasm.wasmBinary = wasmBuf;
+    ort.env.wasm.wasmBinary = wasmBuf.slice(0);
     return ort;
   }
 

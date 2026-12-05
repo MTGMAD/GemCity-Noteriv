@@ -10,14 +10,14 @@ import { renderTtsSettingsSection } from './tts-settings';
 type TabId = 'general' | 'player' | 'tts' | 'ai' | 'prompts';
 
 const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
-  { id: 'general', label: 'General & modules' },
-  { id: 'player', label: 'GemAudio Player' },
-  { id: 'tts', label: 'GemTTS' },
-  { id: 'ai', label: 'AI & models' },
-  { id: 'prompts', label: 'Prompt library' },
+  { id: 'general', label: 'General' },
+  { id: 'player', label: 'Player' },
+  { id: 'tts', label: 'Speech' },
+  { id: 'ai', label: 'AI' },
+  { id: 'prompts', label: 'Prompts' },
 ];
 
-export const PLUGIN_VERSION = '0.3.5';
+export const PLUGIN_VERSION = '0.3.6';
 
 /** Renders GemCity's tabbed settings view inside Noteriv's Settings tab container. */
 export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): () => void {
@@ -28,20 +28,6 @@ export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): (
 
     const root = document.createElement('div');
     root.className = 'gc-settings';
-
-    const header = document.createElement('div');
-    header.className = 'gc-settings-header';
-
-    const title = document.createElement('h2');
-    title.className = 'gc-settings-title';
-    title.textContent = 'GemCity';
-
-    const version = document.createElement('span');
-    version.className = 'gc-settings-version';
-    version.textContent = `v${PLUGIN_VERSION}`;
-
-    header.append(title, version);
-    root.append(header);
 
     const tabBar = document.createElement('div');
     tabBar.className = 'gc-tabs';
@@ -61,6 +47,11 @@ export function renderSettingsTab(container: HTMLElement, ctx: PluginContext): (
       });
       tabBar.append(btn);
     }
+
+    const version = document.createElement('span');
+    version.className = 'gc-settings-version';
+    version.textContent = `v${PLUGIN_VERSION}`;
+    tabBar.append(version);
 
     root.append(tabBar);
 

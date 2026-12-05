@@ -1,41 +1,37 @@
 /* GemCity for Noteriv — Theme-aware styles using Noteriv CSS custom properties */
 
+/* Keep Noteriv's Settings modal a steady size when switching between GemCity tabs */
+.settings-modal:has(.gc-settings) {
+  height: 76vh;
+  min-height: 540px;
+}
+
 .gc-settings {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding: 8px 4px 24px;
+  gap: 14px;
+  padding: 2px 2px 24px;
+  min-height: 100%;
+  box-sizing: border-box;
   color: var(--text-primary, #cdd6f4);
   font-size: 13px;
 }
 
-.gc-settings-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  border-bottom: 1px solid var(--border, #45475a);
-  padding-bottom: 10px;
-}
-
-.gc-settings-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--text-primary, #cdd6f4);
-}
-
 .gc-settings-version {
+  margin-left: auto;
   font-size: 11px;
   color: var(--text-muted, #6c7086);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .gc-tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
   border-bottom: 1px solid var(--border, #45475a);
-  padding-bottom: 6px;
+  padding-bottom: 8px;
 }
 
 .gc-tab {
@@ -43,9 +39,10 @@
   border: 1px solid transparent;
   border-radius: 6px;
   color: var(--text-secondary, #bac2de);
-  padding: 6px 12px;
+  padding: 5px 10px;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
@@ -157,7 +154,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 14px;
   padding: 10px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--border, #45475a) 55%, transparent);
 }
@@ -166,12 +164,29 @@
   border-bottom: none;
 }
 
+.gc-setting-row-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.gc-setting-row-stacked .gc-setting-control {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.gc-setting-row-stacked .gc-select,
+.gc-setting-row-stacked .gc-input {
+  flex: 1 1 200px;
+  max-width: 100%;
+}
+
 .gc-setting-info {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 180px;
+  min-width: 170px;
 }
 
 .gc-setting-label {
@@ -189,7 +204,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .gc-input,
@@ -200,7 +217,11 @@
   color: var(--text-primary, #cdd6f4);
   padding: 6px 10px;
   font-size: 12px;
-  min-width: 200px;
+  min-width: 150px;
+  max-width: 210px;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
   outline: none;
 }
 

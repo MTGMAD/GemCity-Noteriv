@@ -107,6 +107,7 @@ export function renderTtsSettingsSection(
 
     const voices = speaker.provider.getVoices();
     const voiceRow = ui.createRow('Voice', `Active provider: ${speaker.provider.label} (${speaker.provider.getModelLabel()})`);
+    voiceRow.row.classList.add('gc-setting-row-stacked');
 
     if (voices.length > 0) {
       const sel = document.createElement('select');
@@ -247,25 +248,25 @@ export function renderTtsSettingsSection(
   const localProvider = tts?.getLocalProvider() ?? null;
   const piperCount = localProvider ? localProvider.piper.getCatalog().length : 124;
 
-  parent.append(
-    ui.createSelectSetting<LocalTtsMode>(
-      'Local TTS engine',
-      'Choose an in-app offline neural engine (no server required, full MP3 export), a local HTTP TTS server, or OS System Speech.',
-      settings.speechLocal.mode,
-      [
-        { value: 'kokoro', label: `Kokoro-82M (In-App Neural, ${KOKORO_VOICES.length} voices)` },
-        { value: 'piper', label: `Piper TTS (In-App Fast Neural, ${piperCount}+ voices / 35+ languages)` },
-        { value: 'server', label: 'Local TTS HTTP server (Pocket TTS / Kokoro-FastAPI / OpenAI)' },
-        { value: 'browser', label: 'System / Web Speech (OS native)' },
-      ],
-      asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.speechLocal.mode = val;
-        });
-        redraw();
-      })
-    )
+  const localEngineRow = ui.createSelectSetting<LocalTtsMode>(
+    'Local TTS engine',
+    'In-app offline neural engine (no server, full MP3 export), local HTTP server, or OS System Speech.',
+    settings.speechLocal.mode,
+    [
+      { value: 'kokoro', label: `Kokoro-82M (${KOKORO_VOICES.length} voices, offline)` },
+      { value: 'piper', label: `Piper TTS (${piperCount}+ voices, offline)` },
+      { value: 'server', label: 'Local HTTP server' },
+      { value: 'browser', label: 'System Speech (OS native)' },
+    ],
+    asyncHandler(async (val) => {
+      await ctx.settings.update((s) => {
+        s.speechLocal.mode = val;
+      });
+      redraw();
+    })
   );
+  localEngineRow.classList.add('gc-setting-row-stacked');
+  parent.append(localEngineRow);
 
   // In-app neural voice installer & manager (Kokoro-82M & Piper TTS)
   if (localProvider && (settings.speechLocal.mode === 'kokoro' || settings.speechLocal.mode === 'piper')) {
@@ -315,6 +316,7 @@ export function renderTtsSettingsSection(
       'Server presets',
       'Quickly configure Pocket TTS (all 27 Kyutai voices), Kokoro-FastAPI (all 54 voices), or OpenedAI / Speaches.'
     );
+    presetRow.row.classList.add('gc-setting-row-stacked');
     const presets: ReadonlyArray<{ label: string; url: string; model: string; voice: string }> = [
       { label: 'Pocket TTS', url: 'http://127.0.0.1:8000/tts', model: 'pocket-tts', voice: 'alba' },
       { label: 'Kokoro-FastAPI', url: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
@@ -586,6 +588,9 @@ function renderUseOverride(
   const choice = settings.speechUses[use];
 
   const row = ui.createRow(label, description);
+  if (choice.provider) {
+    row.row.classList.add('gc-setting-row-stacked');
+  }
 
   const provSelect = document.createElement('select');
   provSelect.className = 'gc-select';

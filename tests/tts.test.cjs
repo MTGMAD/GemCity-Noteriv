@@ -405,24 +405,25 @@ async function runTests() {
       },
     };
 
-    // Mock lightweight fake ONNX Runtime + fake eSpeak-NG phonemizer + Kokoro assets
+    // Mock lightweight fake ONNX Runtime matching real onnxruntime-web v1.20.1 (class InferenceSession!)
     const fakeOrtJs = `
+      class InferenceSession {
+        static async create() {
+          return {
+            run: async function(feeds) {
+              if (!feeds.input_ids || !feeds.style || !feeds.speed) throw new Error('Missing Kokoro feeds');
+              var wave = new Float32Array(2400);
+              for (var i = 0; i < wave.length; i++) wave[i] = Math.sin(i * 0.1) * 0.25;
+              return { waveform: { data: wave, dims: [2400], type: 'float32' } };
+            },
+            release: async function() {}
+          };
+        }
+      }
       var ort = {
         env: { wasm: {} },
         Tensor: function(type, data, dims) { this.type = type; this.data = data; this.dims = dims; },
-        InferenceSession: {
-          create: async function() {
-            return {
-              run: async function(feeds) {
-                if (!feeds.input_ids || !feeds.style || !feeds.speed) throw new Error('Missing Kokoro feeds');
-                var wave = new Float32Array(2400);
-                for (var i = 0; i < wave.length; i++) wave[i] = Math.sin(i * 0.1) * 0.25;
-                return { waveform: { data: wave, dims: [2400], type: 'float32' } };
-              },
-              release: async function() {}
-            };
-          }
-        }
+        InferenceSession: InferenceSession
       };
     `;
     const fakePhonemizeJs = `
