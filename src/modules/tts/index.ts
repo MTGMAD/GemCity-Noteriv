@@ -192,6 +192,11 @@ export class GemTtsModule implements GemModule {
     return this.providers;
   }
 
+  getLocalProvider(): LocalSpeech | null {
+    const found = this.providers.find((p): p is LocalSpeech => p instanceof LocalSpeech);
+    return found ?? null;
+  }
+
   getSpeaker(use: SpeechUse): Speaker {
     if (!this.ctx || this.providers.length === 0) {
       throw new Error('GemTTS module is not loaded.');

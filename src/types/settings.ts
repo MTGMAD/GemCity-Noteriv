@@ -12,7 +12,8 @@ export interface ModuleToggles {
 
 export type SpeechProviderId = 'openrouter' | 'openai' | 'local';
 export type SpeechUse = 'notes' | 'answers' | 'files';
-export type LocalTtsMode = 'browser' | 'server';
+export type LocalTtsMode = 'kokoro' | 'piper' | 'server' | 'browser';
+export type LocalKokoroQuality = 'q8' | 'fp32';
 export type ChunkStrategy = 'none' | 'sentence' | 'paragraph' | 'word';
 export type AudioControlsVisibility = 'while-playing' | 'always' | 'never';
 export type ClockFormat = '12' | '24';
@@ -197,6 +198,7 @@ export interface GemCitySettings {
   speechLocal: {
     mode: LocalTtsMode;
     voice: string;
+    kokoroQuality: LocalKokoroQuality;
     serverUrl: string;
     serverModel: string;
     serverApiKey: string;
@@ -307,8 +309,9 @@ export const DEFAULT_SETTINGS: GemCitySettings = {
     voice: 'af_heart',
   },
   speechLocal: {
-    mode: 'browser',
-    voice: '',
+    mode: 'kokoro',
+    voice: 'af_heart',
+    kokoroQuality: 'q8',
     serverUrl: 'http://127.0.0.1:8880/v1',
     serverModel: 'kokoro',
     serverApiKey: '',

@@ -1,5 +1,7 @@
 import { asyncHandler, getErrorMessage, Modal, type PluginContext } from '../core';
 import type { GemTtsModule } from '../modules/tts';
+import { KOKORO_VOICES } from '../modules/tts/local/catalog';
+import { formatBytes } from '../modules/tts/local/storage';
 import {
   describeSpeechPrice,
   fetchOpenRouterSpeechModels,
@@ -13,6 +15,7 @@ import type {
   SpeechProviderId,
   SpeechUse,
 } from '../types';
+import { openLocalVoicesModal } from './local-voices-modal';
 
 const SAMPLE_TEXT = 'Hello from GemCity for Noteriv. This is how your selected voice sounds.';
 
@@ -123,6 +126,22 @@ export function renderTtsSettingsSection(
         })
       );
       voiceRow.control.append(sel);
+    } else if (
+      speaker.provider.id === 'local' &&
+      (settings.speechLocal.mode === 'kokoro' || settings.speechLocal.mode === 'piper')
+    ) {
+      const localProvider = tts.getLocalProvider();
+      if (localProvider) {
+        const installBtn = document.createElement('button');
+        installBtn.type = 'button';
+        installBtn.className = 'gc-btn gc-btn-primary';
+        installBtn.textContent = 'Install voices…';
+        installBtn.addEventListener('click', () => {
+          const tab = settings.speechLocal.mode === 'piper' ? 'piper' : 'kokoro';
+          openLocalVoicesModal(ctx, tts, localProvider, tab, redraw);
+        });
+        voiceRow.control.append(installBtn);
+      }
     } else {
       const inp = document.createElement('input');
       inp.type = 'text';
@@ -224,15 +243,20 @@ export function renderTtsSettingsSection(
     )
   );
 
-  // Local TTS mode + server configuration
+  // Local TTS mode + in-app neural installer / server configuration
+  const localProvider = tts?.getLocalProvider() ?? null;
+  const piperCount = localProvider ? localProvider.piper.getCatalog().length : 124;
+
   parent.append(
     ui.createSelectSetting<LocalTtsMode>(
       'Local TTS engine',
-      'Use offline System Speech (zero setup) or a local OpenAI-compatible TTS HTTP server (supports MP3 export).',
+      'Choose an in-app offline neural engine (no server required, full MP3 export), a local HTTP TTS server, or OS System Speech.',
       settings.speechLocal.mode,
       [
-        { value: 'browser', label: 'System / Web Speech (offline, zero setup)' },
-        { value: 'server', label: 'Local TTS HTTP server (OpenAI-compatible)' },
+        { value: 'kokoro', label: `Kokoro-82M (In-App Neural, ${KOKORO_VOICES.length} voices)` },
+        { value: 'piper', label: `Piper TTS (In-App Fast Neural, ${piperCount}+ voices / 35+ languages)` },
+        { value: 'server', label: 'Local TTS HTTP server (Pocket TTS / Kokoro-FastAPI / OpenAI)' },
+        { value: 'browser', label: 'System / Web Speech (OS native)' },
       ],
       asyncHandler(async (val) => {
         await ctx.settings.update((s) => {
@@ -243,11 +267,84 @@ export function renderTtsSettingsSection(
     )
   );
 
+  // In-app neural voice installer & manager (Kokoro-82M & Piper TTS)
+  if (localProvider && (settings.speechLocal.mode === 'kokoro' || settings.speechLocal.mode === 'piper')) {
+    const job = localProvider.getInstallJob();
+    const kokoroInstalled = localProvider.kokoro.getInstalledVoices().length;
+    const kokoroReady = localProvider.kokoro.getReadyQuality(settings.speechLocal.kokoroQuality);
+    const piperInstalled = localProvider.piper.getInstalledVoiceKeys().length;
+    const totalBytes = localProvider.store.getTotalBytes();
+
+    const statusDesc = job
+      ? `Downloading ${job.label}: ${formatBytes(job.loaded)}${job.total > 0 ? ` / ${formatBytes(job.total)}` : ''}…`
+      : settings.speechLocal.mode === 'kokoro'
+        ? kokoroReady && kokoroInstalled > 0
+          ? `Kokoro-82M (${kokoroReady}) ready · ${kokoroInstalled}/${KOKORO_VOICES.length} voice(s) installed · ${formatBytes(totalBytes)} local storage`
+          : `No Kokoro voices installed yet. Click Manage & install voices to install Kokoro-82M and any or all ${KOKORO_VOICES.length} voices.`
+        : piperInstalled > 0
+          ? `Piper TTS ready · ${piperInstalled} voice model(s) installed · ${formatBytes(totalBytes)} local storage`
+          : `No Piper voices installed yet. Click Manage & install voices to browse and install from ${piperCount}+ voices across 35+ languages.`;
+
+    const manageRow = ui.createRow('Local neural voices (offline)', statusDesc);
+    const manageBtn = document.createElement('button');
+    manageBtn.type = 'button';
+    manageBtn.className = 'gc-btn gc-btn-primary';
+    manageBtn.textContent = 'Manage & install voices…';
+    manageBtn.addEventListener('click', () => {
+      if (!tts) return;
+      const tab = settings.speechLocal.mode === 'piper' ? 'piper' : 'kokoro';
+      openLocalVoicesModal(ctx, tts, localProvider, tab, redraw);
+    });
+    manageRow.control.append(manageBtn);
+    parent.append(manageRow.row);
+  }
+
+  if (settings.speechLocal.mode === 'browser' && localProvider) {
+    const count = localProvider.getSystemVoiceCount();
+    if (count === 0) {
+      parent.append(
+        ui.createBanner(
+          'No OS System Speech voices were detected in this WebView (common on Linux WebKitGTK). Switch Local TTS engine to Kokoro-82M or Piper TTS above for 1-click offline neural voices & MP3 export, or install speech-dispatcher + espeak-ng.'
+        )
+      );
+    }
+  }
+
   if (settings.speechLocal.mode === 'server') {
+    const presetRow = ui.createRow(
+      'Server presets',
+      'Quickly configure Pocket TTS (all 27 Kyutai voices), Kokoro-FastAPI (all 54 voices), or OpenedAI / Speaches.'
+    );
+    const presets: ReadonlyArray<{ label: string; url: string; model: string; voice: string }> = [
+      { label: 'Pocket TTS', url: 'http://127.0.0.1:8000/tts', model: 'pocket-tts', voice: 'alba' },
+      { label: 'Kokoro-FastAPI', url: 'http://127.0.0.1:8880/v1', model: 'kokoro', voice: 'af_heart' },
+      { label: 'OpenedAI / Speaches', url: 'http://127.0.0.1:8000/v1', model: 'tts-1', voice: 'alloy' },
+    ];
+    for (const p of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'gc-btn';
+      btn.textContent = p.label;
+      btn.addEventListener(
+        'click',
+        asyncHandler(async () => {
+          await ctx.settings.update((s) => {
+            s.speechLocal.serverUrl = p.url;
+            s.speechLocal.serverModel = p.model;
+            s.speechLocal.voice = p.voice;
+          });
+          ctx.notify(`Local TTS server preset applied: ${p.label}`, 2500);
+          redraw();
+        })
+      );
+      presetRow.control.append(btn);
+    }
+    parent.append(presetRow.row);
+
     parent.append(
       ui.createTextSetting(
         'Local TTS server URL',
-        'Base URL of your local OpenAI-compatible speech endpoint (e.g. http://127.0.0.1:8880/v1).',
+        'Base URL of your local TTS server (e.g. http://127.0.0.1:8880/v1 or http://127.0.0.1:8000/tts for Pocket TTS).',
         settings.speechLocal.serverUrl,
         asyncHandler(async (val) => {
           await ctx.settings.update((s) => {
@@ -257,12 +354,23 @@ export function renderTtsSettingsSection(
       ),
       ui.createTextSetting(
         'Local TTS model',
-        'Model identifier sent to your local server (e.g. kokoro).',
+        'Model identifier sent to your local server (e.g. kokoro, pocket-tts, tts-1).',
         settings.speechLocal.serverModel,
         asyncHandler(async (val) => {
           await ctx.settings.update((s) => {
             s.speechLocal.serverModel = val.trim() || 'kokoro';
           });
+        })
+      ),
+      ui.createTextSetting(
+        'Custom voice ID (optional)',
+        'Override or enter any custom voice name supported by your server.',
+        settings.speechLocal.voice,
+        asyncHandler(async (val) => {
+          await ctx.settings.update((s) => {
+            s.speechLocal.voice = val.trim();
+          });
+          redraw();
         })
       ),
       ui.createTextSetting(
@@ -277,6 +385,34 @@ export function renderTtsSettingsSection(
         true
       )
     );
+
+    if (localProvider) {
+      const testRow = ui.createRow(
+        'Test server connection',
+        'Verify your local TTS server is running and load its full voice list.'
+      );
+      const testConnBtn = document.createElement('button');
+      testConnBtn.type = 'button';
+      testConnBtn.className = 'gc-btn gc-btn-primary';
+      testConnBtn.textContent = 'Test connection & load voices';
+      testConnBtn.addEventListener(
+        'click',
+        asyncHandler(async () => {
+          testConnBtn.disabled = true;
+          testConnBtn.textContent = 'Testing…';
+          try {
+            const res = await localProvider.testConnection();
+            ctx.notify(res.message, res.ok ? 4000 : 6000);
+            redraw();
+          } finally {
+            testConnBtn.disabled = false;
+            testConnBtn.textContent = 'Test connection & load voices';
+          }
+        })
+      );
+      testRow.control.append(testConnBtn);
+      parent.append(testRow.row);
+    }
   }
 
   // ── 3. Per-Use Voice Overrides (AI Answers & Audio Exports) ──────────────

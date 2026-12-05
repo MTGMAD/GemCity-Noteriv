@@ -9,6 +9,7 @@ import type { SpeechAudio, SpeechProvider } from './types';
 const FIRST_CHUNK_SIZE = 200;
 const CHUNKS_AHEAD = 2;
 const EXPORT_CONCURRENCY = 3;
+const BROWSER_SPEECH_START_TIMEOUT_MS = 2500;
 
 interface CacheEntry {
   audio: SpeechAudio;
@@ -41,6 +42,7 @@ export class SpeechPlayer {
   private session = 0;
   private abort: AbortController | null = null;
   private audio: HTMLAudioElement | null = null;
+  private activeUtterance: SpeechSynthesisUtterance | null = null;
   private endCurrent: (() => void) | null = null;
   private active = false;
   private paused = false;
@@ -282,23 +284,57 @@ export class SpeechPlayer {
 
   private speakWithBrowser(text: string, voiceId: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        reject(new Error('System speech synthesis is unavailable.'));
+      if (
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window) ||
+        typeof SpeechSynthesisUtterance === 'undefined'
+      ) {
+        reject(
+          new Error(
+            'System speech synthesis is unavailable in this WebView. Switch Local TTS to Server mode or use OpenRouter/OpenAI.'
+          )
+        );
         return;
       }
+
       const synth = window.speechSynthesis;
+      try {
+        // Clear any wedged utterance queue left over from an earlier call
+        synth.cancel();
+      } catch {
+        // Ignore cancel errors on stubbed implementations
+      }
+
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.rate = Math.max(0.25, Math.min(4.0, this.rate));
 
-      if (voiceId) {
-        const match = synth.getVoices().find((v) => v.voiceURI === voiceId || v.name === voiceId);
+      const voices = typeof synth.getVoices === 'function' ? synth.getVoices() : [];
+      if (voiceId && voices.length > 0) {
+        const match = voices.find((v) => v.voiceURI === voiceId || v.name === voiceId);
         if (match) utterance.voice = match;
       }
 
       let settled = false;
+      let started = false;
+      let startTimer: number | null = null;
+
+      const clearStartTimer = () => {
+        if (startTimer !== null) {
+          window.clearTimeout(startTimer);
+          startTimer = null;
+        }
+      };
+
       const done = (error?: Error) => {
         if (settled) return;
         settled = true;
+        clearStartTimer();
+        utterance.onstart = null;
+        utterance.onend = null;
+        utterance.onerror = null;
+        if (this.activeUtterance === utterance) {
+          this.activeUtterance = null;
+        }
         if (this.endCurrent === cancelCurrent) {
           this.endCurrent = null;
         }
@@ -307,6 +343,10 @@ export class SpeechPlayer {
       };
       const cancelCurrent = () => done();
 
+      utterance.onstart = () => {
+        started = true;
+        clearStartTimer();
+      };
       utterance.onend = () => done();
       utterance.onerror = (evt) => {
         if (evt.error === 'canceled' || evt.error === 'interrupted') {
@@ -316,7 +356,33 @@ export class SpeechPlayer {
         }
       };
 
+      this.activeUtterance = utterance;
       this.endCurrent = cancelCurrent;
+
+      // On Linux WebKitGTK (Tauri), speechSynthesis.speak() often silently hangs when
+      // speech-dispatcher / espeak-ng voices are unavailable. Detect that quickly.
+      startTimer = window.setTimeout(() => {
+        if (settled || started || this.paused) return;
+        if (synth.speaking) {
+          started = true;
+          return;
+        }
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore cancel errors
+        }
+        const noVoicesHint =
+          voices.length === 0
+            ? 'No system voices were detected in this WebView (common on Linux).'
+            : 'System speech did not start playing.';
+        done(
+          new Error(
+            `${noVoicesHint} Switch Local TTS engine to Kokoro-82M or Piper TTS in Settings → GemCity → GemTTS to install offline neural voices.`
+          )
+        );
+      }, BROWSER_SPEECH_START_TIMEOUT_MS);
+
       synth.speak(utterance);
       if (this.paused) synth.pause();
     });
@@ -342,6 +408,7 @@ export class SpeechPlayer {
     this.audio?.pause();
     this.endCurrent?.();
     this.audio = null;
+    this.activeUtterance = null;
     this.endCurrent = null;
     this.currentChunkText = '';
 

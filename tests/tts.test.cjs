@@ -336,6 +336,326 @@ async function runTests() {
     await plugin.onUnload();
   });
 
+  await test('Manage & Install Local Voices modal exposes all 54 Kokoro voices and all 124+ Piper voices', async () => {
+    setupDom();
+    const saved = JSON.stringify({
+      speechProvider: 'local',
+      speechLocal: { mode: 'kokoro', voice: 'af_heart', kokoroQuality: 'q8' },
+    });
+    const { api, state } = createMockNoterivApi({
+      '.noteriv/plugins/gemcity/data.json': saved,
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const cleanup = state.settingsTabs.get('settings').render(container);
+
+    container.querySelector('.gc-tab[data-tab="tts"]').click();
+
+    const manageBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Manage & install voices')
+    );
+    assert.ok(manageBtn, 'Manage & install voices button must exist');
+    manageBtn.click();
+
+    const modal = document.querySelector('.gc-modal');
+    assert.ok(modal, 'Local voices modal should open');
+
+    // Kokoro tab shows all 54 voices and bulk install actions
+    const kokoroRows = modal.querySelectorAll('.gc-local-voice-row');
+    assert.equal(kokoroRows.length, 54, 'Kokoro tab should list all 54 official voices');
+    const modalButtons = Array.from(modal.querySelectorAll('button')).map((b) => b.textContent);
+    assert.ok(modalButtons.some((t) => t.includes('Install all English (28)')), 'Should offer Install all English (28)');
+    assert.ok(modalButtons.some((t) => t.includes('Install all 54 voices')), 'Should offer Install all 54 voices');
+
+    // Switch to Piper TTS tab and verify all 124+ voices appear
+    const piperTab = Array.from(modal.querySelectorAll('.gc-tab')).find((b) =>
+      b.textContent.includes('Piper TTS')
+    );
+    assert.ok(piperTab, 'Piper TTS tab must exist');
+    piperTab.click();
+
+    const piperRows = modal.querySelectorAll('.gc-local-voice-row');
+    assert.ok(piperRows.length >= 124, `Piper tab should list all 124+ voices (got ${piperRows.length})`);
+
+    // Close modal cleanly
+    const doneBtn = Array.from(modal.querySelectorAll('button')).find((b) => b.textContent === 'Done');
+    doneBtn.click();
+
+    if (typeof cleanup === 'function') cleanup();
+    await plugin.onUnload();
+  });
+
+  await test('In-app Kokoro-82M installs offline WASM runtime + model + voice and exports tagged MP3', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const origCreateObjectURL = global.URL.createObjectURL;
+    const origRevokeObjectURL = global.URL.revokeObjectURL;
+    const writtenBinary = new Map();
+
+    global.URL.createObjectURL = () => 'blob:mock-local-runtime';
+    global.URL.revokeObjectURL = () => {};
+    global.window.electronAPI = {
+      createDir: async () => true,
+      writeBinaryFile: async (absPath, b64) => {
+        writtenBinary.set(absPath, b64);
+        return true;
+      },
+    };
+
+    // Mock lightweight fake ONNX Runtime + fake eSpeak-NG phonemizer + Kokoro assets
+    const fakeOrtJs = `
+      var ort = {
+        env: { wasm: {} },
+        Tensor: function(type, data, dims) { this.type = type; this.data = data; this.dims = dims; },
+        InferenceSession: {
+          create: async function() {
+            return {
+              run: async function(feeds) {
+                if (!feeds.input_ids || !feeds.style || !feeds.speed) throw new Error('Missing Kokoro feeds');
+                var wave = new Float32Array(2400);
+                for (var i = 0; i < wave.length; i++) wave[i] = Math.sin(i * 0.1) * 0.25;
+                return { waveform: { data: wave, dims: [2400], type: 'float32' } };
+              },
+              release: async function() {}
+            };
+          }
+        }
+      };
+    `;
+    const fakePhonemizeJs = `
+      function createPiperPhonemize(opts) {
+        return Promise.resolve({
+          callMain: function() {
+            opts.print(JSON.stringify({ phonemes: ['h', 'e', 'l', 'o'], phoneme_ids: [1, 20, 0, 2] }));
+          }
+        });
+      }
+    `;
+    const fakeTokenizer = JSON.stringify({ model: { vocab: { h: 10, e: 11, l: 12, o: 13 } } });
+    const fakeStyleVec = new Float32Array(510 * 256).buffer;
+
+    const toBuf = (str) => new TextEncoder().encode(str).buffer;
+    global.fetch = async (url) => {
+      const u = String(url);
+      let buf = new Uint8Array([1, 2, 3, 4]).buffer;
+      if (u.endsWith('ort.wasm.min.js')) buf = toBuf(fakeOrtJs);
+      else if (u.endsWith('piper_phonemize.js')) buf = toBuf(fakePhonemizeJs);
+      else if (u.endsWith('tokenizer.json')) buf = toBuf(fakeTokenizer);
+      else if (u.endsWith('.bin')) buf = fakeStyleVec;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === 'content-length' ? String(buf.byteLength) : 'application/octet-stream') },
+        arrayBuffer: async () => buf,
+      };
+    };
+
+    try {
+      const saved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'kokoro', voice: 'af_heart', kokoroQuality: 'q8' },
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': saved,
+      });
+      state.setSelection('Hello from local Kokoro neural TTS.');
+
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      // Open modal & install Heart (af_heart)
+      const container = document.createElement('div');
+      document.body.append(container);
+      const cleanup = state.settingsTabs.get('settings').render(container);
+      container.querySelector('.gc-tab[data-tab="tts"]').click();
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent.includes('Manage & install voices'))
+        .click();
+
+      const modal = document.querySelector('.gc-modal');
+      const firstInstallBtn = Array.from(modal.querySelectorAll('.gc-local-voice-row button')).find(
+        (b) => b.textContent === 'Install'
+      );
+      assert.ok(firstInstallBtn, 'Install button for af_heart should exist');
+      firstInstallBtn.click();
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Verify export works 100% offline using installed Kokoro-82M!
+      await state.commands.get('tts-export-audio').callback();
+      await flush();
+
+      assert.equal(writtenBinary.size, 1, 'Local Kokoro should export 1 MP3 file');
+      const [mp3Path, mp3B64] = Array.from(writtenBinary.entries())[0];
+      assert.ok(mp3Path.endsWith('.mp3'));
+      assert.equal(Buffer.from(mp3B64, 'base64').subarray(0, 3).toString('ascii'), 'ID3');
+
+      if (typeof cleanup === 'function') cleanup();
+      await plugin.onUnload();
+    } finally {
+      global.fetch = origFetch;
+      global.URL.createObjectURL = origCreateObjectURL;
+      global.URL.revokeObjectURL = origRevokeObjectURL;
+      delete global.window.electronAPI;
+    }
+  });
+
+  await test('Local HTTP Server supports Pocket TTS (/tts streaming WAV) and OpenAI-compatible bare URL + 422 WAV fallback', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const writtenBinary = new Map();
+    const requests = [];
+
+    global.window.electronAPI = {
+      createDir: async () => true,
+      writeBinaryFile: async (absPath, b64) => {
+        writtenBinary.set(absPath, b64);
+        return true;
+      },
+    };
+
+    // Build a streaming WAV with 0xFFFFFFFF data size (like pocket-tts serve emits!)
+    function makeStreamingWav() {
+      const pcm = makeFakePcmBuffer(2400);
+      const wav = new ArrayBuffer(44 + pcm.byteLength);
+      const v = new DataView(wav);
+      const writeStr = (o, s) => {
+        for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i));
+      };
+      writeStr(0, 'RIFF');
+      v.setUint32(4, 0xffffffff, true);
+      writeStr(8, 'WAVEfmt ');
+      v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true);
+      v.setUint16(22, 1, true);
+      v.setUint32(24, 24000, true);
+      v.setUint32(28, 48000, true);
+      v.setUint16(32, 2, true);
+      v.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      v.setUint32(40, 0xffffffff, true);
+      new Uint8Array(wav).set(new Uint8Array(pcm), 44);
+      return wav;
+    }
+
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      requests.push({ url: u, body: init?.body });
+      if (u.endsWith('/tts')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/octet-stream' },
+          arrayBuffer: async () => makeStreamingWav(),
+        };
+      }
+      // OpenAI-compatible bare URL resolves to /v1/audio/speech and rejects mp3 with 422 -> auto-retries wav
+      if (u.endsWith('/v1/audio/speech')) {
+        const parsed = JSON.parse(init.body);
+        if (parsed.response_format === 'mp3') {
+          return { ok: false, status: 422, text: async () => 'mp3 unsupported' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'audio/wav' },
+          arrayBuffer: async () => makeStreamingWav(),
+        };
+      }
+      return { ok: false, status: 404, text: async () => 'not found' };
+    };
+
+    try {
+      // 1) Pocket TTS server test
+      const pocketSaved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'server', serverUrl: 'http://127.0.0.1:8000/tts', serverModel: 'pocket-tts', voice: 'alba' },
+      });
+      const env1 = createMockNoterivApi({ '.noteriv/plugins/gemcity/data.json': pocketSaved });
+      env1.state.setSelection('Testing Pocket TTS streaming WAV export.');
+      const plugin1 = loadBuiltPlugin();
+      await plugin1.onLoad(env1.api);
+      await env1.state.commands.get('tts-export-audio').callback();
+      await flush();
+      assert.equal(writtenBinary.size, 1, 'Pocket TTS should export normalized MP3');
+      assert.ok(requests[0].url.endsWith('/tts'), 'Pocket TTS should POST to /tts');
+      await plugin1.onUnload();
+
+      // 2) Bare URL Kokoro-FastAPI server test with 422 mp3->wav fallback
+      const kokoroSaved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'server', serverUrl: 'http://127.0.0.1:8880', serverModel: 'kokoro', voice: 'af_heart' },
+      });
+      const env2 = createMockNoterivApi({ '.noteriv/plugins/gemcity/data.json': kokoroSaved });
+      env2.state.setSelection('Testing bare URL Kokoro server fallback.');
+      const plugin2 = loadBuiltPlugin();
+      await plugin2.onLoad(env2.api);
+      await env2.state.commands.get('tts-export-audio').callback();
+      await flush();
+      assert.equal(writtenBinary.size, 2, 'Bare URL server should resolve /v1/audio/speech and retry WAV');
+      assert.ok(
+        requests.some((r) => r.url === 'http://127.0.0.1:8880/v1/audio/speech'),
+        'Bare URL should auto-resolve to /v1/audio/speech'
+      );
+      await plugin2.onUnload();
+    } finally {
+      global.fetch = origFetch;
+      delete global.window.electronAPI;
+    }
+  });
+
+  await test('System Web Speech silent-hang watchdog detects non-starting WebKitGTK speech and shows error notice', async () => {
+    setupDom();
+    let canceled = false;
+    global.window.speechSynthesis = {
+      speaking: false,
+      getVoices: () => [],
+      speak: () => {
+        // Simulate Linux WebKitGTK silently doing nothing (no onstart/onend/onerror)
+      },
+      cancel: () => {
+        canceled = true;
+      },
+      pause: () => {},
+      resume: () => {},
+    };
+    global.SpeechSynthesisUtterance = class MockUtterance {
+      constructor(text) {
+        this.text = text;
+        this.rate = 1;
+      }
+    };
+
+    try {
+      const saved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'browser', voice: '' },
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': saved,
+      });
+      state.setSelection('Watchdog test sentence.');
+
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      await state.commands.get('tts-read-selection').callback();
+      assert.ok(canceled, 'Watchdog should cancel stuck speechSynthesis');
+      const notice = document.querySelector('#gemcity-toast-container')?.textContent || '';
+      assert.ok(
+        notice.includes('No system voices were detected') || notice.includes('Kokoro-82M'),
+        `Should notify user about missing system voices (got: ${notice})`
+      );
+
+      await plugin.onUnload();
+    } finally {
+      delete global.window.speechSynthesis;
+      delete global.SpeechSynthesisUtterance;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

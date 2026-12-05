@@ -4,6 +4,7 @@ import {
   type ChunkStrategy,
   type ClockFormat,
   type GemCitySettings,
+  type LocalKokoroQuality,
   type LocalTtsMode,
   type ModelConfig,
   type ReasoningLevel,
@@ -26,7 +27,8 @@ import type { VaultAdapter } from './vault-adapter';
 export const SETTINGS_FILE_PATH = '.noteriv/plugins/gemcity/data.json';
 
 const SPEECH_PROVIDERS: readonly SpeechProviderId[] = ['openrouter', 'openai', 'local'];
-const LOCAL_TTS_MODES: readonly LocalTtsMode[] = ['browser', 'server'];
+const LOCAL_TTS_MODES: readonly LocalTtsMode[] = ['kokoro', 'piper', 'server', 'browser'];
+const KOKORO_QUALITIES: readonly LocalKokoroQuality[] = ['q8', 'fp32'];
 const CHUNK_STRATEGIES: readonly ChunkStrategy[] = ['none', 'sentence', 'paragraph', 'word'];
 const AUDIO_VISIBILITY: readonly AudioControlsVisibility[] = ['while-playing', 'always', 'never'];
 const CLOCK_FORMATS: readonly ClockFormat[] = ['12', '24'];
@@ -140,6 +142,12 @@ function sanitizeSettings(raw: unknown): GemCitySettings {
     speechLocal: {
       mode: readOneOf(speechLocalObj, 'mode', LOCAL_TTS_MODES, defaults.speechLocal.mode),
       voice: readString(speechLocalObj, 'voice', defaults.speechLocal.voice),
+      kokoroQuality: readOneOf(
+        speechLocalObj,
+        'kokoroQuality',
+        KOKORO_QUALITIES,
+        defaults.speechLocal.kokoroQuality
+      ),
       serverUrl: readString(speechLocalObj, 'serverUrl', defaults.speechLocal.serverUrl),
       serverModel: readString(speechLocalObj, 'serverModel', defaults.speechLocal.serverModel),
       serverApiKey: readString(speechLocalObj, 'serverApiKey', defaults.speechLocal.serverApiKey),
