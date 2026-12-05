@@ -72,6 +72,106 @@ export function removeAudioEmbedFromMarkdown(markdown: string, audioRelativePath
   return text;
 }
 
+/**
+ * Rewrites all embeds/links pointing to `oldRelativePath` (`![[...]]`, ` ```gemplayer `, and
+ * Markdown `[...](...)` links) to `newRelativePath`, preserving any `#anchor` or `|alias`.
+ */
+export function rewriteAudioEmbedInMarkdown(
+  markdown: string,
+  oldRelativePath: string,
+  newRelativePath: string
+): string {
+  const cleanOld = normalizeVaultPath(oldRelativePath);
+  const cleanNew = normalizeVaultPath(newRelativePath);
+  if (!cleanOld || !cleanNew || cleanOld === cleanNew) return markdown;
+
+  const cleanOldLower = cleanOld.toLowerCase();
+  const oldBaseLower = cleanOldLower.split('/').pop() || cleanOldLower;
+
+  const matchesOldTarget = (rawTarget: string): boolean => {
+    const normalized = normalizeVaultPath(rawTarget.trim()).toLowerCase();
+    if (!normalized) return false;
+    return (
+      normalized === cleanOldLower ||
+      normalized === oldBaseLower ||
+      normalized.endsWith(`/${oldBaseLower}`)
+    );
+  };
+
+  let text = markdown;
+
+  // 1. Rewrite ```gemplayer fenced code blocks
+  const fenceRegex = /(^|\n)(```gemplayer[ \t]*\n)([\s\S]*?)(\n```[ \t]*(?=\n|$))/gi;
+  text = text.replace(
+    fenceRegex,
+    (fullMatch, leadingBreak: string, openFence: string, body: string, closeFence: string) => {
+      let changed = false;
+      const lines = body.split('\n').map((rawLine) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#')) return rawLine;
+        const kvMatch = /^(\s*path\s*:\s*)(["']?)(.+?)(\2)(\s*)$/i.exec(rawLine);
+        if (kvMatch) {
+          const rawTarget = kvMatch[3].replace(/^!\[\[/, '').replace(/\]\]$/, '');
+          if (matchesOldTarget(rawTarget)) {
+            changed = true;
+            return `${kvMatch[1]}${kvMatch[2]}${cleanNew}${kvMatch[4]}${kvMatch[5]}`;
+          }
+          return rawLine;
+        }
+        const bareMatch = /^(\s*)(["']?)(.+?)(\2)(\s*)$/.exec(rawLine);
+        if (bareMatch) {
+          const isWiki = bareMatch[3].startsWith('![[') && bareMatch[3].endsWith(']]');
+          const rawTarget = isWiki ? bareMatch[3].slice(3, -2) : bareMatch[3];
+          if (matchesOldTarget(rawTarget)) {
+            changed = true;
+            const replacement = isWiki ? `![[${cleanNew}]]` : cleanNew;
+            return `${bareMatch[1]}${bareMatch[2]}${replacement}${bareMatch[4]}${bareMatch[5]}`;
+          }
+        }
+        return rawLine;
+      });
+      return changed ? `${leadingBreak}${openFence}${lines.join('\n')}${closeFence}` : fullMatch;
+    }
+  );
+
+  // 2. Rewrite ![[...]] wiki-embeds (preserving #anchor and |alias)
+  text = text.replace(/!\[\[([^\]]+)\]\]/g, (fullMatch, inner: string) => {
+    const trimmed = inner.trim();
+    const pipeIdx = trimmed.indexOf('|');
+    const hashIdx = trimmed.indexOf('#');
+    const cutCandidates = [pipeIdx, hashIdx].filter((idx) => idx >= 0);
+    const suffixStart = cutCandidates.length > 0 ? Math.min(...cutCandidates) : trimmed.length;
+    const rawTarget = trimmed.slice(0, suffixStart);
+    const suffix = trimmed.slice(suffixStart);
+    if (!matchesOldTarget(rawTarget)) return fullMatch;
+    return `![[${cleanNew}${suffix}]]`;
+  });
+
+  // 3. Rewrite Markdown audio links ![label](path) or [label](path)
+  text = text.replace(/(!?\[[^\]]*\]\()([^)\n]+)(\))/g, (fullMatch, open: string, rawDest: string, close: string) => {
+    const trimmed = rawDest.trim();
+    const hasAngles = trimmed.startsWith('<') && trimmed.endsWith('>');
+    const inner = hasAngles ? trimmed.slice(1, -1).trim() : trimmed;
+    let decoded = inner;
+    try {
+      decoded = decodeURIComponent(inner);
+    } catch {
+      decoded = inner;
+    }
+    if (!matchesOldTarget(decoded)) return fullMatch;
+    const wasEncoded = inner !== decoded && /%[0-9a-f]{2}/i.test(inner);
+    const formatted = wasEncoded
+      ? cleanNew
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/')
+      : cleanNew;
+    return `${open}${hasAngles ? `<${formatted}>` : formatted}${close}`;
+  });
+
+  return text;
+}
+
 const MAX_SEGMENT_CHARS = 110;
 
 /**

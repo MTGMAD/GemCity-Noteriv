@@ -109,6 +109,7 @@ export class GemAudioPlayerModule implements GemModule {
   private detachedPool = new Map<string, ParkedDomEntry[]>();
   private assetCache = new Map<string, CachedAudioAsset>();
   private timingsCache = new Map<string, GemsTimingData | null>();
+  private renamingPaths = new Set<string>();
   private deleteHandler: ((...args: unknown[]) => void) | null = null;
   private unsubVaultWatcher: (() => void) | null = null;
 
@@ -287,6 +288,7 @@ export class GemAudioPlayerModule implements GemModule {
     }
     this.assetCache.clear();
     this.timingsCache.clear();
+    this.renamingPaths.clear();
 
     this.ctx = null;
     this.loaded = false;
@@ -296,7 +298,7 @@ export class GemAudioPlayerModule implements GemModule {
 
   private async handleAudioDeleted(ctx: PluginContext, rawPath: string): Promise<void> {
     const deleted = this.toVaultRelativePath(ctx, rawPath);
-    if (!deleted) return;
+    if (!deleted || this.renamingPaths.has(deleted)) return;
     this.evictAsset(deleted);
 
     for (const player of [...this.players]) {
@@ -775,6 +777,46 @@ export class GemAudioPlayerModule implements GemModule {
     return asset;
   }
 
+  private handleAudioRenamed(oldPath: string, newPath: string): void {
+    const oldClean = normalizeVaultPath(oldPath);
+    const newClean = normalizeVaultPath(newPath);
+    if (!oldClean || !newClean || oldClean === newClean) return;
+
+    const cachedAsset = this.assetCache.get(oldClean);
+    if (cachedAsset) {
+      this.assetCache.delete(oldClean);
+      this.assetCache.set(newClean, cachedAsset);
+    }
+
+    if (this.timingsCache.has(oldClean)) {
+      const cachedTimings = this.timingsCache.get(oldClean) ?? null;
+      this.timingsCache.delete(oldClean);
+      this.timingsCache.set(newClean, cachedTimings);
+    }
+
+    for (const entry of this.domPlayers.values()) {
+      if (entry.relPath === oldClean) {
+        entry.relPath = newClean;
+      }
+    }
+
+    for (const overlay of this.activeOverlays.values()) {
+      if (overlay.relPath === oldClean) overlay.relPath = newClean;
+      if (overlay.embedPath === oldClean) overlay.embedPath = newClean;
+    }
+
+    const parked = this.detachedPool.get(oldClean);
+    if (parked && parked.length > 0) {
+      this.detachedPool.delete(oldClean);
+      const target = this.detachedPool.get(newClean) ?? [];
+      for (const item of parked) {
+        item.relPath = newClean;
+        target.push(item);
+      }
+      this.detachedPool.set(newClean, target);
+    }
+  }
+
   private async mountIntoContainer(
     ctx: PluginContext,
     container: HTMLElement,
@@ -804,8 +846,17 @@ export class GemAudioPlayerModule implements GemModule {
       timings,
       details,
       blobUrlToRevoke: null,
-      onRenamed: (oldPath) => {
-        this.evictAsset(oldPath);
+      onBeforeRename: (oldPath) => {
+        this.renamingPaths.add(normalizeVaultPath(oldPath));
+      },
+      onAfterRename: (oldPath) => {
+        const clean = normalizeVaultPath(oldPath);
+        window.setTimeout(() => {
+          this.renamingPaths.delete(clean);
+        }, 800);
+      },
+      onRenamed: (oldPath, newPath) => {
+        this.handleAudioRenamed(oldPath, newPath);
       },
       onDeleted: (deletedPath) => {
         this.evictAsset(deletedPath);

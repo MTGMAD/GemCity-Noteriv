@@ -217,6 +217,59 @@ export class VaultAdapter {
     return Array.from(folders).sort((a, b) => a.localeCompare(b));
   }
 
+  /** Lists all vault-relative `.md` file paths (excluding hidden dot-folders like `.noteriv`). */
+  async listMarkdownFiles(): Promise<string[]> {
+    const files = new Set<string>();
+    const addIfMarkdown = (raw: string) => {
+      const rel = this.toRelativePath(raw) ?? normalizeVaultPath(raw);
+      if (!rel || !rel.toLowerCase().endsWith('.md')) return;
+      if (rel.split('/').some((seg) => seg.startsWith('.'))) return;
+      files.add(rel);
+    };
+
+    const bridge = getHostBridge();
+    const base = this.api.app.vaultPath;
+    if (bridge?.listVaultFiles && base) {
+      try {
+        const all = await bridge.listVaultFiles(base);
+        for (const item of all) addIfMarkdown(item);
+        return Array.from(files).sort((a, b) => a.localeCompare(b));
+      } catch {
+        // Fall through
+      }
+    }
+    if (bridge?.listAllFiles && base) {
+      try {
+        const all = await bridge.listAllFiles(base);
+        for (const item of all) addIfMarkdown(item.relativePath);
+        return Array.from(files).sort((a, b) => a.localeCompare(b));
+      } catch {
+        // Fall through
+      }
+    }
+
+    // Fallback: recursive walk via api.vault.list
+    const walk = async (dir?: string): Promise<void> => {
+      try {
+        const entries = await this.api.vault.list(dir);
+        for (const entry of entries) {
+          const rel = normalizeVaultPath(entry.path || (dir ? `${dir}/${entry.name}` : entry.name));
+          if (!rel || entry.name.startsWith('.')) continue;
+          if (entry.isDir) {
+            await walk(rel);
+          } else if (rel.toLowerCase().endsWith('.md')) {
+            files.add(rel);
+          }
+        }
+      } catch {
+        // Ignore unreadable folder
+      }
+    };
+    await walk();
+
+    return Array.from(files).sort((a, b) => a.localeCompare(b));
+  }
+
   /**
    * Opens the OS native folder picker starting inside `defaultRelativeFolder` (e.g. GemCity/Audio).
    * Returns `{ status: 'picked', folder } | { status: 'outside-vault' } | { status: 'canceled' } | { status: 'unsupported' }`.

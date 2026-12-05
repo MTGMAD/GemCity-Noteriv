@@ -709,6 +709,105 @@ async function runTests() {
     }
   });
 
+  await test('Rename/Move rewrites ![[...]] and gemplayer embeds in active editor + other vault notes and guards watcher against trashing .gems.json', async () => {
+    setupDom();
+    const trashed = [];
+    let vaultChangeCb = null;
+
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/draft-123.mp3': buildTestTaggedMp3Base64(),
+      'GemCity/Audio/draft-123.gems.json': JSON.stringify({
+        version: 1,
+        voice: 'af_heart',
+        model: 'kokoro',
+        chunks: [{ text: 'Hello.', startTime: 0, duration: 1 }],
+        totalDuration: 1,
+      }),
+      'Notes/Story.md': '# Story\n\n![[GemCity/Audio/draft-123.mp3]]\n\nBody text.',
+      'Notes/Index.md':
+        'Links:\n![[GemCity/Audio/draft-123.mp3|Chapter 1]]\n```gemplayer\npath: GemCity/Audio/draft-123.mp3\n```\n',
+    });
+    api.app.currentFile = '/mock-vault/Notes/Story.md';
+    api.editor.setContent(state.files.get('Notes/Story.md'));
+
+    global.window.electronAPI = {
+      listVaultFiles: async () => Array.from(state.files.keys()),
+      onVaultChanged: (cb) => {
+        vaultChangeCb = cb;
+        return () => { vaultChangeCb = null; };
+      },
+      trashSystem: async (absPath) => {
+        trashed.push(absPath);
+      },
+      renameUpdatingLinks: async (_vp, oldAbs, newAbs) => {
+        const oldRel = oldAbs.replace('/mock-vault/', '');
+        const newRel = newAbs.replace('/mock-vault/', '');
+        const data = state.files.get(oldRel);
+        if (data === undefined) return false;
+        state.files.delete(oldRel);
+        state.files.set(newRel, data);
+        // Simulate Noteriv's filesystem watcher firing immediately when old file disappears!
+        if (vaultChangeCb) vaultChangeCb(oldAbs);
+        return true;
+      },
+    };
+
+    try {
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const el = document.createElement('div');
+      document.body.append(el);
+      state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/draft-123.mp3', el, {
+        source: 'GemCity/Audio/draft-123.mp3',
+        language: 'gemplayer',
+        sourcePath: 'Notes/Story.md',
+      });
+      await flush();
+
+      // Open Rename/Move modal and move to a new folder + new filename with spaces
+      el.querySelector('button[aria-label="Rename or move"]').click();
+      await flush();
+
+      const nameInput = document.querySelector('.gc-modal input[aria-label="Audio file name"]');
+      const folderInput = document.querySelector('.gc-modal input[aria-label="Vault folder"]');
+      nameInput.value = 'Chapter 1 Final';
+      folderInput.value = 'Audio Stories/My Book';
+
+      document.querySelector('.gc-modal .gc-btn-primary').click();
+      await flush();
+      await flush();
+
+      // 1. Both MP3 and .gems.json moved cleanly (and watcher did NOT trash .gems.json!)
+      assert.equal(trashed.length, 0, 'Rename must NEVER trigger watcher to trash .gems.json');
+      assert.equal(state.files.has('Audio Stories/My Book/Chapter 1 Final.mp3'), true);
+      assert.equal(state.files.has('Audio Stories/My Book/Chapter 1 Final.gems.json'), true);
+      assert.equal(el.querySelector('.gc-player-deleted'), null, 'Player must NOT show deleted after rename');
+
+      // 2. Active open note in CodeMirror has the new path so it survives app restart!
+      assert.equal(
+        api.editor.getContent(),
+        '# Story\n\n![[Audio Stories/My Book/Chapter 1 Final.mp3]]\n\nBody text.',
+        'Active editor content must be rewritten to the new audio path'
+      );
+
+      // 3. Other vault notes (both ![[...|alias]] and ```gemplayer blocks) were updated too!
+      const indexNote = state.files.get('Notes/Index.md');
+      assert.ok(
+        indexNote.includes('![[Audio Stories/My Book/Chapter 1 Final.mp3|Chapter 1]]'),
+        'Other vault notes must rewrite ![[...]] preserving alias'
+      );
+      assert.ok(
+        indexNote.includes('path: Audio Stories/My Book/Chapter 1 Final.mp3'),
+        'Other vault notes must rewrite ```gemplayer path lines'
+      );
+
+      await plugin.onUnload();
+    } finally {
+      delete global.window.electronAPI;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

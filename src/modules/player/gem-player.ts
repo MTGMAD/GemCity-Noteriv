@@ -10,7 +10,11 @@ import {
   type PluginContext,
 } from '../../core';
 import type { ActivePlayback, GemsTimingChunk, GemsTimingData } from '../../types';
-import { expandTimingChunks, removeAudioEmbedFromMarkdown } from './note-embed';
+import {
+  expandTimingChunks,
+  removeAudioEmbedFromMarkdown,
+  rewriteAudioEmbedInMarkdown,
+} from './note-embed';
 
 const SPEED_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '0.50', label: '0.50x' },
@@ -30,6 +34,8 @@ export interface GemPlayerOptions {
   timings: GemsTimingData | null;
   details: string[];
   blobUrlToRevoke?: string | null;
+  onBeforeRename?: (oldPath: string) => void;
+  onAfterRename?: (oldPath: string) => void;
   onRenamed?: (oldPath: string, newPath: string) => void;
   onDeleted?: (path: string) => void;
 }
@@ -75,6 +81,8 @@ export class GemPlayer {
   private readonly segments: GemsTimingChunk[];
   private readonly details: string[];
   private readonly blobUrlToRevoke: string | null;
+  private readonly onBeforeRenameCb?: (oldPath: string) => void;
+  private readonly onAfterRenameCb?: (oldPath: string) => void;
   private readonly onRenamedCb?: (oldPath: string, newPath: string) => void;
   private readonly onDeletedCb?: (path: string) => void;
 
@@ -114,6 +122,8 @@ export class GemPlayer {
     this.segments = options.timings?.chunks ? expandTimingChunks(options.timings.chunks) : [];
     this.details = options.details;
     this.blobUrlToRevoke = options.blobUrlToRevoke ?? null;
+    this.onBeforeRenameCb = options.onBeforeRename;
+    this.onAfterRenameCb = options.onAfterRename;
     this.onRenamedCb = options.onRenamed;
     this.onDeletedCb = options.onDeleted;
     this.waveformSeeds = this.buildWaveformSeeds(this.filePath);
@@ -903,24 +913,68 @@ export class GemPlayer {
       }
 
       const oldPath = this.filePath;
-      const ok = await this.ctx.vault.rename(oldPath, nextPath);
-      if (!ok) {
-        this.ctx.notify(`Could not move/rename ${oldPath}.`, 4500);
-        return;
-      }
+      this.onBeforeRenameCb?.(oldPath);
+      try {
+        const ok = await this.ctx.vault.rename(oldPath, nextPath);
+        if (!ok) {
+          this.ctx.notify(`Could not move/rename ${oldPath}.`, 4500);
+          return;
+        }
 
-      const oldGems = oldPath.replace(/\.[^.]+$/, '.gems.json');
-      const newGems = nextPath.replace(/\.[^.]+$/, '.gems.json');
-      if (await this.ctx.vault.exists(oldGems)) {
-        await this.ctx.vault.rename(oldGems, newGems);
-      }
+        const oldGems = oldPath.replace(/\.[^.]+$/, '.gems.json');
+        const newGems = nextPath.replace(/\.[^.]+$/, '.gems.json');
+        if (await this.ctx.vault.exists(oldGems)) {
+          await this.ctx.vault.rename(oldGems, newGems);
+        }
 
-      this.filePath = nextPath;
-      this.filenameEl.textContent = nextFileName;
-      this.filenameEl.title = nextPath;
-      this.onRenamedCb?.(oldPath, nextPath);
-      this.ctx.notify(`Moved to ${nextPath}`, 3000);
-      modal.close();
+        // Update player identity & module caches BEFORE editing CodeMirror so widget swaps recycle cleanly.
+        this.filePath = nextPath;
+        this.filenameEl.textContent = nextFileName;
+        this.filenameEl.title = nextPath;
+        this.onRenamedCb?.(oldPath, nextPath);
+
+        // 1. Update the currently open note directly in CodeMirror so it saves the new path immediately.
+        let updatedActiveEditor = false;
+        const editorContent = this.ctx.api.editor.getContent();
+        if (editorContent !== null) {
+          const rewritten = rewriteAudioEmbedInMarkdown(editorContent, oldPath, nextPath);
+          if (rewritten !== editorContent) {
+            this.ctx.api.editor.setContent(rewritten);
+            updatedActiveEditor = true;
+          }
+        }
+
+        // 2. Also update any other Markdown notes in the vault referencing the old audio path.
+        const currentFile = this.ctx.api.app.currentFile;
+        const activeRel = currentFile
+          ? this.ctx.vault.toRelativePath(currentFile) ?? normalizeVaultPath(currentFile)
+          : null;
+        let updatedOtherNotes = 0;
+        try {
+          const mdFiles = await this.ctx.vault.listMarkdownFiles();
+          for (const mdPath of mdFiles) {
+            if (updatedActiveEditor && activeRel && mdPath === activeRel) continue;
+            const raw = await this.ctx.vault.readText(mdPath);
+            if (!raw) continue;
+            const rewritten = rewriteAudioEmbedInMarkdown(raw, oldPath, nextPath);
+            if (rewritten !== raw) {
+              if (await this.ctx.vault.writeText(mdPath, rewritten)) {
+                updatedOtherNotes++;
+              }
+            }
+          }
+        } catch {
+          // Best-effort vault-wide link update; active note is already updated above.
+        }
+
+        const totalNotes = (updatedActiveEditor ? 1 : 0) + updatedOtherNotes;
+        const linkNote =
+          totalNotes > 0 ? ` (updated ${totalNotes} ${totalNotes === 1 ? 'note' : 'notes'})` : '';
+        this.ctx.notify(`Moved to ${nextPath}${linkNote}`, 3500);
+        modal.close();
+      } finally {
+        this.onAfterRenameCb?.(oldPath);
+      }
     });
 
     nameInput.addEventListener('keydown', (e) => {

@@ -883,15 +883,22 @@ body.gc-player-enabled audio[data-local-media] {
 }
 
 /* Rename modal row */
+.gc-modal-body .gc-input,
+.gc-modal-body .gc-select {
+  max-width: 100%;
+}
+
 .gc-rename-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
 }
 
 .gc-rename-input {
   flex: 1;
   min-width: 0;
+  max-width: none;
 }
 
 .gc-rename-ext {
