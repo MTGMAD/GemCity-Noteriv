@@ -45,7 +45,6 @@ export class SpeechPlayer {
   private active = false;
   private paused = false;
   private usingBrowserSpeech = false;
-  private switchingSpeed = false;
 
   private currentUse: SpeechUse = 'notes';
   private currentLabel = 'Reading aloud';
@@ -272,7 +271,7 @@ export class SpeechPlayer {
         const p = audio.play();
         if (p && typeof p.catch === 'function') {
           p.catch((err: unknown) => {
-            if (this.audio === audio && !this.paused && !this.switchingSpeed) {
+            if (this.audio === audio && !this.paused) {
               end(err instanceof Error ? err : new Error(String(err)));
             }
           });
@@ -328,7 +327,6 @@ export class SpeechPlayer {
     const wasActive = this.active;
     this.active = false;
     this.paused = false;
-    this.switchingSpeed = false;
     this.abort?.abort();
     this.abort = null;
 
@@ -385,26 +383,8 @@ export class SpeechPlayer {
     if (!Number.isFinite(rate) || rate <= 0) return;
     this.rate = Math.max(0.25, Math.min(4.0, rate));
     if (this.audio && !this.usingBrowserSpeech) {
-      const wasPlaying = !this.audio.paused;
-      const savedTime = this.audio.currentTime || 0;
-      if (!wasPlaying) {
-        this.audio.defaultPlaybackRate = this.rate;
-        this.audio.playbackRate = this.rate;
-      } else {
-        this.switchingSpeed = true;
-        this.audio.pause();
-        this.audio.defaultPlaybackRate = this.rate;
-        this.audio.playbackRate = this.rate;
-        if (savedTime > 0) this.audio.currentTime = savedTime;
-        const p = this.audio.play();
-        if (p && typeof p.then === 'function') {
-          void p.finally(() => {
-            this.switchingSpeed = false;
-          });
-        } else {
-          this.switchingSpeed = false;
-        }
-      }
+      this.audio.defaultPlaybackRate = this.rate;
+      this.audio.playbackRate = this.rate;
     }
     this.emitState();
   }

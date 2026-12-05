@@ -95,7 +95,6 @@ export class GemPlayer {
   private currentSpeed = 1.0;
   private currentGain = 1.0;
   private transcriptVisible = false;
-  private switchingSpeed = false;
   private lastActiveSegment = -1;
 
   private activePortal: { el: HTMLElement; cleanup: () => void } | null = null;
@@ -548,14 +547,18 @@ export class GemPlayer {
       if (this.audioEl.paused) this.drawWaveform(false);
     });
     this.audioEl.addEventListener('play', () => {
-      if (this.switchingSpeed) return;
       this.playBtn.textContent = '⏸';
       this.playBtn.setAttribute('aria-label', 'Pause');
       this.registerActivePlayback();
       this.startVisualizer();
     });
+    this.audioEl.addEventListener('playing', () => {
+      if (Math.abs(this.audioEl.playbackRate - this.currentSpeed) > 0.01) {
+        this.audioEl.defaultPlaybackRate = this.currentSpeed;
+        this.audioEl.playbackRate = this.currentSpeed;
+      }
+    });
     this.audioEl.addEventListener('pause', () => {
-      if (this.switchingSpeed) return;
       this.playBtn.textContent = '▶';
       this.playBtn.setAttribute('aria-label', 'Play');
       this.stopVisualizer();
@@ -602,9 +605,9 @@ export class GemPlayer {
   }
 
   /**
-   * Applies playback speed safely on WebKitGTK/GStreamer: pausing briefly, updating the
-   * rate, re-seeking to the exact saved timestamp, and resuming avoids GStreamer's
-   * mid-stream scaletempo stall bug.
+   * Applies playback speed directly without pausing or issuing a conflicting currentTime seek
+   * (which cancels GStreamer's async rate seek on WebKitGTK). If GStreamer stalls or rejects
+   * the rate under preservesPitch, automatically retries with preservesPitch=false.
    */
   private applySpeed(rate: number, label: string): void {
     if (!Number.isFinite(rate) || rate <= 0) return;
@@ -613,44 +616,27 @@ export class GemPlayer {
     this.speedBtn.dataset.currentSpeed = String(rate);
 
     const wasPlaying = !this.audioEl.paused;
-    const savedTime = this.audioEl.currentTime || 0;
+    this.audioEl.defaultPlaybackRate = rate;
+    this.audioEl.playbackRate = rate;
 
-    if (!wasPlaying) {
-      this.audioEl.defaultPlaybackRate = rate;
-      this.audioEl.playbackRate = rate;
-      return;
-    }
+    if (!wasPlaying) return;
 
-    this.switchingSpeed = true;
-    const finishSwitch = () => {
-      if (!this.switchingSpeed) return;
-      this.switchingSpeed = false;
-      const playing = !this.audioEl.paused;
-      this.playBtn.textContent = playing ? '⏸' : '▶';
-      this.playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
-      if (playing) {
-        this.registerActivePlayback();
-        this.startVisualizer();
+    // Guard: if Linux WebKitGTK/GStreamer stalled or snapped playbackRate back because
+    // scaletempo (preservesPitch) failed on this stream, retry once without pitch-shift filter.
+    window.setTimeout(() => {
+      if (this.destroyed || this.currentSpeed !== rate) return;
+      const rateReverted = Math.abs(this.audioEl.playbackRate - rate) > 0.05;
+      if (this.audioEl.paused || rateReverted) {
+        if ('preservesPitch' in this.audioEl) {
+          (this.audioEl as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = false;
+        }
+        this.audioEl.defaultPlaybackRate = rate;
+        this.audioEl.playbackRate = rate;
+        if (this.audioEl.paused) {
+          void this.audioEl.play().catch(() => undefined);
+        }
       }
-    };
-
-    try {
-      this.audioEl.pause();
-      this.audioEl.defaultPlaybackRate = rate;
-      this.audioEl.playbackRate = rate;
-      if (Number.isFinite(savedTime) && savedTime > 0) {
-        this.audioEl.currentTime = savedTime;
-      }
-      this.audioEl.addEventListener('playing', finishSwitch, { once: true });
-      window.setTimeout(finishSwitch, 300);
-
-      const p = this.audioEl.play();
-      if (p && typeof p.catch === 'function') {
-        void p.catch(() => finishSwitch());
-      }
-    } catch {
-      finishSwitch();
-    }
+    }, 150);
   }
 
   start(): void {

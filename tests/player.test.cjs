@@ -425,6 +425,15 @@ async function runTests() {
     assert.equal(time, 12.5, 'Resume must keep currentTime at 12.5s (not reset to 0)');
     assert.equal(playBtn.textContent, '⏸');
 
+    // 4. Switch speed to 1.25x while playing — MUST stay playing without pausing and apply 1.25x!
+    const speedBtn = el.querySelector('.gc-player-speed-btn');
+    speedBtn.click();
+    const opt125 = document.body.querySelector('.gc-portal-speed .gc-player-speed-option[data-speed="1.25"]');
+    opt125.click();
+    assert.equal(isPaused, false, 'Changing speed while playing must NOT pause or stop audio');
+    assert.equal(audio.playbackRate, 1.25, 'Audio playbackRate must be updated to 1.25');
+    assert.equal(time, 12.5, 'Changing speed must not reset or jump currentTime');
+
     await plugin.onUnload();
     assert.equal(document.getElementById('gemcity-audio-sink'), null, 'Audio sink cleaned up on unload');
   });
