@@ -456,10 +456,41 @@
 
 /* ── GemAudio Player ──────────────────────────────────────────────────────── */
 
+.cm-line:has(.gc-player-embed-host) {
+  line-height: 0 !important;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+}
+
+.cm-line:has(.gc-player-embed-host) > .cm-widgetBuffer {
+  display: none !important;
+}
+
 .md-embed-wrapper:has(.gc-player-embed-host) {
   display: block;
   width: 100%;
   max-width: 100%;
+  margin: 0;
+  line-height: 0;
+}
+
+.cm-line.gc-active-audio-line {
+  padding-top: calc(var(--gc-player-overlay-h, 132px) + 6px) !important;
+}
+
+.gc-player-overlay-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.gc-player-overlay-slot {
+  position: absolute;
+  pointer-events: auto;
+  box-sizing: border-box;
 }
 
 .gc-player-embed-host,
@@ -485,7 +516,7 @@
   max-width: 100%;
   box-sizing: border-box;
   padding: 12px 14px;
-  margin: 8px 0;
+  margin: 2px 0;
   border-radius: 10px;
   background: var(--bg-secondary, #181825);
   border: 1px solid var(--border, #45475a);

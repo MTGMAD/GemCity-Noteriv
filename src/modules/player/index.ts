@@ -18,10 +18,17 @@ const BODY_ENABLED_CLASS = 'gc-player-enabled';
 const RECYCLE_GRACE_MS = 400;
 
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'webm', 'flac', 'm4a']);
+const STANDALONE_AUDIO_EMBED_RE =
+  /^\s*!\[\[([^\]|]+?\.(?:mp3|wav|ogg|webm|flac|m4a))(?:\|[^\]]*)?\]\]\s*$/i;
 
 function isAudioPath(filePath: string): boolean {
   const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
   return AUDIO_EXTENSIONS.has(ext);
+}
+
+export function extractAudioEmbedPath(lineText: string): string | null {
+  const match = STANDALONE_AUDIO_EMBED_RE.exec(lineText);
+  return match ? normalizeVaultPath(match[1]) : null;
 }
 
 /** Parse either a bare path or `path: ...` YAML-like syntax inside a ```gemplayer block. */
@@ -63,6 +70,16 @@ interface ParkedDomEntry {
   retireTimer: number;
 }
 
+interface ActiveOverlayEntry {
+  relPath: string;
+  embedPath: string;
+  player: GemPlayer | null;
+  host: HTMLElement;
+  slot: HTMLDivElement;
+  lineEl: HTMLElement;
+  resizeObserver: ResizeObserver | null;
+}
+
 /**
  * GemAudio Player module:
  * - Instantly hides native Noteriv `<audio>` embeds via `body.gc-player-enabled` so default
@@ -70,6 +87,9 @@ interface ParkedDomEntry {
  * - Synchronously recycles & re-attaches live `GemPlayer` DOM cards whenever Noteriv's
  *   CodeMirror `RenderedMarkdownWidget` recreates embed spans on keystrokes/clicks — zero
  *   flashing, zero rebuilds, zero playback interruption.
+ * - Keeps the live `GemPlayer` pinned right above the cursor line when the cursor enters an
+ *   `![[...mp3]]` line (Obsidian-style), so the player never disappears and only interacts
+ *   when the cursor sits at its very bottom edge.
  * - Renders ` ```gemplayer ` fenced code blocks via `api.markdown.registerCodeBlockProcessor`.
  */
 export class GemAudioPlayerModule implements GemModule {
@@ -82,8 +102,10 @@ export class GemAudioPlayerModule implements GemModule {
   private ctx: PluginContext | null = null;
   private players = new Set<GemPlayer>();
   private domObserver: MutationObserver | null = null;
+  private resizeHandler: (() => void) | null = null;
   private vaultCheckTimer: number | null = null;
   private domPlayers = new Map<HTMLAudioElement, MountedDomEntry>();
+  private activeOverlays = new Map<HTMLElement, ActiveOverlayEntry>();
   private detachedPool = new Map<string, ParkedDomEntry[]>();
   private assetCache = new Map<string, CachedAudioAsset>();
   private timingsCache = new Map<string, GemsTimingData | null>();
@@ -207,6 +229,25 @@ export class GemAudioPlayerModule implements GemModule {
     if (this.domObserver) {
       this.domObserver.disconnect();
       this.domObserver = null;
+    }
+
+    if (this.resizeHandler && typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.resizeHandler);
+      this.resizeHandler = null;
+    }
+
+    // Destroy all active cursor-line overlays
+    for (const entry of this.activeOverlays.values()) {
+      entry.resizeObserver?.disconnect();
+      entry.lineEl.classList.remove('gc-active-audio-line');
+      entry.lineEl.style.removeProperty('--gc-player-overlay-h');
+      entry.player?.destroy();
+      if (entry.player) this.players.delete(entry.player);
+      entry.slot.remove();
+    }
+    this.activeOverlays.clear();
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('.gc-player-overlay-layer').forEach((el) => el.remove());
     }
 
     // Destroy all parked players
@@ -337,12 +378,82 @@ export class GemAudioPlayerModule implements GemModule {
   }
 
   private claimParkedEntry(relPath: string): MountedDomEntry | null {
-    const list = this.detachedPool.get(relPath);
-    if (!list || list.length === 0) return null;
-    const parked = list.shift()!;
-    if (list.length === 0) this.detachedPool.delete(relPath);
-    window.clearTimeout(parked.retireTimer);
-    return { relPath: parked.relPath, player: parked.player, host: parked.host };
+    const exact = this.detachedPool.get(relPath);
+    if (exact && exact.length > 0) {
+      const parked = exact.shift()!;
+      if (exact.length === 0) this.detachedPool.delete(relPath);
+      window.clearTimeout(parked.retireTimer);
+      return { relPath: parked.relPath, player: parked.player, host: parked.host };
+    }
+
+    // Shorthand wikilink fallback (e.g. `![[clip.mp3]]` matching `GemCity/Audio/clip.mp3`)
+    const wantedBase = relPath.split('/').pop()?.toLowerCase();
+    if (!wantedBase) return null;
+    for (const [key, list] of this.detachedPool) {
+      if (list.length === 0) continue;
+      if (key.split('/').pop()?.toLowerCase() === wantedBase) {
+        const parked = list.shift()!;
+        if (list.length === 0) this.detachedPool.delete(key);
+        window.clearTimeout(parked.retireTimer);
+        return { relPath: parked.relPath, player: parked.player, host: parked.host };
+      }
+    }
+    return null;
+  }
+
+  private getOrCreateOverlayLayer(lineEl: HTMLElement): HTMLElement | null {
+    const scroller = lineEl.closest<HTMLElement>('.cm-scroller') ?? lineEl.closest<HTMLElement>('.cm-editor');
+    if (!scroller) return null;
+    let layer = scroller.querySelector<HTMLElement>(':scope > .gc-player-overlay-layer');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'gc-player-overlay-layer';
+      layer.setAttribute('contenteditable', 'false');
+      scroller.append(layer);
+    }
+    return layer;
+  }
+
+  private positionOverlayEntry(entry: ActiveOverlayEntry): void {
+    const { lineEl, host, slot } = entry;
+    if (!lineEl.isConnected || !slot.isConnected) return;
+    const scroller = slot.closest<HTMLElement>('.cm-scroller') ?? slot.closest<HTMLElement>('.cm-editor');
+    if (!scroller) return;
+
+    const measuredH = Math.ceil(host.getBoundingClientRect().height || host.offsetHeight || 132);
+    const heightStr = `${Math.max(80, measuredH)}px`;
+    if (!lineEl.classList.contains('gc-active-audio-line')) {
+      lineEl.classList.add('gc-active-audio-line');
+    }
+    if (lineEl.style.getPropertyValue('--gc-player-overlay-h') !== heightStr) {
+      lineEl.style.setProperty('--gc-player-overlay-h', heightStr);
+    }
+
+    const scrollerRect = scroller.getBoundingClientRect();
+    const lineRect = lineEl.getBoundingClientRect();
+    const top = Math.max(0, lineRect.top - scrollerRect.top + scroller.scrollTop);
+    const left = Math.max(0, lineRect.left - scrollerRect.left + scroller.scrollLeft);
+    slot.style.top = `${top}px`;
+    slot.style.left = `${left}px`;
+    slot.style.width = lineRect.width > 0 ? `${lineRect.width}px` : '100%';
+  }
+
+  private releaseOverlayEntry(entry: ActiveOverlayEntry, shouldPark: boolean): void {
+    this.activeOverlays.delete(entry.lineEl);
+    entry.resizeObserver?.disconnect();
+    entry.lineEl.classList.remove('gc-active-audio-line');
+    entry.lineEl.style.removeProperty('--gc-player-overlay-h');
+    entry.slot.remove();
+
+    if (shouldPark && entry.player) {
+      this.parkEntry({ relPath: entry.relPath, player: entry.player, host: entry.host });
+    } else if (entry.player) {
+      entry.player.destroy();
+      this.players.delete(entry.player);
+      entry.host.remove();
+    } else {
+      entry.host.remove();
+    }
   }
 
   private startDomObserver(ctx: PluginContext): void {
@@ -355,12 +466,22 @@ export class GemAudioPlayerModule implements GemModule {
           this.parkEntry(entry);
         }
       }
+
+      for (const [lineEl, overlay] of [...this.activeOverlays]) {
+        const hasRenderedWidget = Boolean(lineEl.querySelector('audio, .md-embed-audio, .gc-player-embed-host'));
+        const embedPath = hasRenderedWidget ? null : extractAudioEmbedPath(lineEl.textContent || '');
+        if (!lineEl.isConnected || hasRenderedWidget || embedPath !== overlay.embedPath) {
+          this.releaseOverlayEntry(overlay, true);
+        }
+      }
     };
 
     const enhanceAudioSync = (audio: HTMLAudioElement) => {
       if (!this.loaded || !audio.isConnected) return;
       if (audio.dataset.gcEnhanced === 'true' || this.domPlayers.has(audio)) return;
-      if (audio.closest('.gc-player, .gc-player-embed-host, #gemcity-audio-sink')) return;
+      if (audio.closest('.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink')) {
+        return;
+      }
       if (
         !audio.classList.contains('md-embed-audio-player') &&
         !audio.hasAttribute('data-local-media')
@@ -376,7 +497,7 @@ export class GemAudioPlayerModule implements GemModule {
       audio.classList.add('gc-hidden-native-audio');
 
       // 1. FAST PATH (0ms, synchronous before paint!):
-      //    If CodeMirror just recreated this embed span on a keystroke/click,
+      //    If CodeMirror just recreated this embed span on a keystroke/click or cursor leave,
       //    re-attach the EXACT existing live GemPlayer card right here!
       const recycled = this.claimParkedEntry(relPath);
       if (recycled) {
@@ -403,10 +524,91 @@ export class GemAudioPlayerModule implements GemModule {
           this.domPlayers.set(audio, entry);
         } else {
           // If CodeMirror already swapped the node during the initial async load, park it
-          // so the replacement node can claim it immediately!
+          // so the replacement node or active-line overlay can claim it immediately!
           this.parkEntry(entry);
         }
       });
+    };
+
+    const syncActiveAudioLines = () => {
+      if (!this.loaded) return;
+      const lines = document.querySelectorAll<HTMLElement>('.cm-editor .cm-content .cm-line');
+      for (const lineEl of Array.from(lines)) {
+        if (lineEl.querySelector('audio, .md-embed-audio, .gc-player-embed-host')) continue;
+        const embedPath = extractAudioEmbedPath(lineEl.textContent || '');
+        if (!embedPath) continue;
+
+        const existing = this.activeOverlays.get(lineEl);
+        if (existing) {
+          this.positionOverlayEntry(existing);
+          continue;
+        }
+
+        const layer = this.getOrCreateOverlayLayer(lineEl);
+        if (!layer) continue;
+
+        const slot = document.createElement('div');
+        slot.className = 'gc-player-overlay-slot md-img-wrapper';
+        slot.setAttribute('contenteditable', 'false');
+        layer.append(slot);
+
+        const recycled = this.claimParkedEntry(embedPath);
+        if (recycled) {
+          slot.append(recycled.host);
+          const entry: ActiveOverlayEntry = {
+            relPath: recycled.relPath,
+            embedPath,
+            player: recycled.player,
+            host: recycled.host,
+            slot,
+            lineEl,
+            resizeObserver: null,
+          };
+          if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => this.positionOverlayEntry(entry));
+            ro.observe(recycled.host);
+            entry.resizeObserver = ro;
+          }
+          this.activeOverlays.set(lineEl, entry);
+          this.positionOverlayEntry(entry);
+          continue;
+        }
+
+        const host = document.createElement('div');
+        host.className = 'gc-player-embed-host md-img-wrapper';
+        host.setAttribute('contenteditable', 'false');
+        slot.append(host);
+
+        const entry: ActiveOverlayEntry = {
+          relPath: embedPath,
+          embedPath,
+          player: null,
+          host,
+          slot,
+          lineEl,
+          resizeObserver: null,
+        };
+        if (typeof ResizeObserver !== 'undefined') {
+          const ro = new ResizeObserver(() => this.positionOverlayEntry(entry));
+          ro.observe(host);
+          entry.resizeObserver = ro;
+        }
+        this.activeOverlays.set(lineEl, entry);
+        this.positionOverlayEntry(entry);
+
+        void this.mountIntoContainer(ctx, host, embedPath).then((player) => {
+          if (!player || !this.loaded) {
+            player?.destroy();
+            return;
+          }
+          if (this.activeOverlays.get(lineEl) === entry && lineEl.isConnected) {
+            entry.player = player;
+            this.positionOverlayEntry(entry);
+          } else {
+            this.parkEntry({ relPath: embedPath, player, host });
+          }
+        });
+      }
     };
 
     const annotateMissingAudioEmbeds = (root: ParentNode) => {
@@ -430,7 +632,9 @@ export class GemAudioPlayerModule implements GemModule {
       if (node instanceof HTMLAudioElement) {
         enhanceAudioSync(node);
       } else if (node instanceof HTMLElement) {
-        if (node.closest('.gc-player, .gc-player-embed-host, #gemcity-audio-sink')) return;
+        if (node.closest('.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink')) {
+          return;
+        }
         node
           .querySelectorAll<HTMLAudioElement>(
             'audio.md-embed-audio-player:not([data-gc-enhanced]), audio[data-local-media]:not([data-gc-enhanced])'
@@ -444,40 +648,56 @@ export class GemAudioPlayerModule implements GemModule {
     this.domObserver = new MutationObserver((mutations) => {
       if (!this.loaded) return;
 
-      let sawRemovals = false;
+      let sawEditorChange = false;
       const addedNodes: Node[] = [];
 
       for (const m of mutations) {
+        const targetEl =
+          m.target instanceof HTMLElement ? m.target : m.target.parentElement;
         if (
-          m.target instanceof HTMLElement &&
-          m.target.closest('.gc-player, .gc-player-embed-host, #gemcity-audio-sink')
+          targetEl &&
+          targetEl.closest('.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink')
         ) {
           continue;
         }
-        if (m.removedNodes.length > 0) sawRemovals = true;
+        sawEditorChange = true;
         for (const node of Array.from(m.addedNodes)) {
           addedNodes.push(node);
         }
       }
 
-      // Park disconnected players FIRST so addedNodes in the same batch can recycle them synchronously!
-      if (sawRemovals) {
-        parkDetachedEntries();
-      }
+      if (!sawEditorChange) return;
+
+      // Park disconnected widgets & stale overlays FIRST so replacements recycle synchronously!
+      parkDetachedEntries();
       for (const node of addedNodes) {
         scanAddedNode(node);
       }
+      // Keep live player visible right above any active cursor line containing `![[...mp3]]`
+      syncActiveAudioLines();
     });
 
-    this.domObserver.observe(document.body, { childList: true, subtree: true });
+    this.domObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
 
-    // Initial scan for already-mounted embeds
+    this.resizeHandler = () => {
+      for (const overlay of this.activeOverlays.values()) {
+        this.positionOverlayEntry(overlay);
+      }
+    };
+    window.addEventListener('resize', this.resizeHandler);
+
+    // Initial scan for already-mounted embeds and active audio lines
     document
       .querySelectorAll<HTMLAudioElement>(
         'audio.md-embed-audio-player:not([data-gc-enhanced]), audio[data-local-media]:not([data-gc-enhanced])'
       )
       .forEach((audio) => enhanceAudioSync(audio));
     annotateMissingAudioEmbeds(document);
+    syncActiveAudioLines();
   }
 
   private toVaultRelativePath(ctx: PluginContext, rawPath: string): string {

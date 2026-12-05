@@ -489,6 +489,88 @@ async function runTests() {
     assert.equal(document.body.classList.contains('gc-player-enabled'), false, 'body.gc-player-enabled removed on unload');
   });
 
+  await test('Moving cursor onto ![[...mp3]] line keeps exact live GemPlayer visible above cursor at bottom edge and recycles back seamlessly', async () => {
+    setupDom();
+    const { api } = createMockNoterivApi();
+    const mp3Bytes = Uint8Array.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    global.window.electronAPI = {
+      createDir: async () => true,
+      readBinaryFile: async () => Buffer.from(mp3Bytes).toString('base64'),
+    };
+    const origCreateObjectURL = global.URL.createObjectURL;
+    global.URL.createObjectURL = () => 'blob:mock-cursor-persist';
+
+    try {
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const editor = document.createElement('div');
+      editor.className = 'cm-editor';
+      const scroller = document.createElement('div');
+      scroller.className = 'cm-scroller';
+      const content = document.createElement('div');
+      content.className = 'cm-content';
+      const lineEl = document.createElement('div');
+      lineEl.className = 'cm-line';
+      content.append(lineEl);
+      scroller.append(content);
+      editor.append(scroller);
+      document.body.append(editor);
+
+      const makeEmbed = () => {
+        const span = document.createElement('span');
+        span.className = 'md-embed-wrapper md-embed-audio';
+        const audio = document.createElement('audio');
+        audio.className = 'md-embed-media md-embed-audio-player';
+        audio.setAttribute('data-local-media', '/mock-vault/GemCity/Audio/chapter.mp3');
+        span.append(audio);
+        return span;
+      };
+
+      // 1. Render audio embed normally
+      lineEl.replaceChildren(makeEmbed());
+      await flush();
+
+      const originalHost = lineEl.querySelector('.gc-player-embed-host');
+      assert.ok(originalHost, 'Initial GemPlayer host should mount');
+
+      // 2. Simulate cursor moving UP onto the audio embed line -> Noteriv replaces widget with raw markdown text
+      lineEl.replaceChildren(document.createTextNode('![[GemCity/Audio/chapter.mp3]]'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const overlaySlot = scroller.querySelector('.gc-player-overlay-layer .gc-player-overlay-slot');
+      assert.ok(overlaySlot, 'Overlay slot must appear on .cm-scroller when cursor enters embed line');
+      assert.equal(
+        overlaySlot.querySelector('.gc-player-embed-host'),
+        originalHost,
+        'Exact same live GemPlayer host must move into overlay without disappearing'
+      );
+      assert.ok(
+        lineEl.classList.contains('gc-active-audio-line'),
+        'Active audio line must reserve top space so cursor sits cleanly at bottom of player'
+      );
+
+      // 3. Simulate cursor moving OFF the line -> Noteriv restores audio widget
+      lineEl.replaceChildren(makeEmbed());
+      await Promise.resolve();
+      await Promise.resolve();
+
+      assert.equal(
+        lineEl.querySelector('.gc-player-embed-host'),
+        originalHost,
+        'Exact same live GemPlayer host must snap back into widget when cursor leaves'
+      );
+      assert.equal(lineEl.classList.contains('gc-active-audio-line'), false, 'Active line class cleared');
+      assert.equal(scroller.querySelector('.gc-player-overlay-slot'), null, 'Overlay slot removed');
+
+      await plugin.onUnload();
+    } finally {
+      global.URL.createObjectURL = origCreateObjectURL;
+      delete global.window.electronAPI;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }
