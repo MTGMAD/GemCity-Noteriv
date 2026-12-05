@@ -409,6 +409,8 @@ async function runTests() {
     const fakeOrtJs = `
       class InferenceSession {
         static async create() {
+          if (ort.env.wasm.wasmBinary) throw new Error('wasmBinary must not be set on ORT 1.20.1');
+          if (!ort.env.wasm.wasmPaths || !ort.env.wasm.wasmPaths.wasm) throw new Error('wasmPaths.wasm missing');
           return {
             run: async function(feeds) {
               if (!feeds.input_ids || !feeds.style || !feeds.speed) throw new Error('Missing Kokoro feeds');

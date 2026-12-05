@@ -156,8 +156,15 @@ export class LocalWasmRuntime {
 
     const decoder = new TextDecoder();
     const ortJs = decoder.decode(jsBuf);
-    const mjsUrl = URL.createObjectURL(new Blob([mjsBuf], { type: 'text/javascript' }));
     const wasmUrl = URL.createObjectURL(new Blob([wasmBuf], { type: 'application/wasm' }));
+    // Patch Emscripten's fallback `new URL("ort-wasm-simd-threaded.wasm", import.meta.url)`
+    // because WHATWG URL forbids resolving relative paths against a `blob:` base URL.
+    const rawMjs = decoder.decode(mjsBuf);
+    const patchedMjs = rawMjs.replace(
+      /\(new URL\(["']ort-wasm-simd-threaded\.wasm["'],\s*import\.meta\.url\)\)\.href/g,
+      JSON.stringify(wasmUrl)
+    );
+    const mjsUrl = URL.createObjectURL(new Blob([patchedMjs], { type: 'text/javascript' }));
     this.blobUrls.push(mjsUrl, wasmUrl);
 
     // Evaluate the UMD bundle in an isolated function scope so it does not pollute globals
@@ -174,8 +181,8 @@ export class LocalWasmRuntime {
     const ort = ortCandidate as unknown as OrtNamespace;
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.proxy = false;
+    // Do NOT set wasmBinary here: in ORT 1.20.1, setting wasmBinary skips config.locateFile!
     ort.env.wasm.wasmPaths = { mjs: mjsUrl, wasm: wasmUrl };
-    ort.env.wasm.wasmBinary = wasmBuf.slice(0);
     return ort;
   }
 

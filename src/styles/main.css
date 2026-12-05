@@ -167,7 +167,12 @@
 .gc-setting-row-stacked {
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
+  gap: 6px;
+}
+
+.gc-setting-row-stacked .gc-setting-info {
+  flex: 0 0 auto;
+  min-width: 0;
 }
 
 .gc-setting-row-stacked .gc-setting-control {
