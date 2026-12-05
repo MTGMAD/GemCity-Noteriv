@@ -127,12 +127,26 @@ export class GemPlayer {
     this.audioEl.src = options.audioSrc;
 
     this.buildUI();
-    this.container.append(this.audioEl);
+    // Attach audio element to a hidden body sink so CodeMirror widget DOM swaps
+    // (which re-parent the visual player card) NEVER detach or hiccup active playback.
+    let sink = document.getElementById('gemcity-audio-sink');
+    if (!sink) {
+      sink = document.createElement('div');
+      sink.id = 'gemcity-audio-sink';
+      sink.style.display = 'none';
+      document.body.append(sink);
+    }
+    sink.append(this.audioEl);
     this.wireAudioEvents();
   }
 
   getFilePath(): string {
     return this.filePath;
+  }
+
+  /** Returns the underlying HTMLAudioElement (useful for tests & diagnostics). */
+  getAudioElement(): HTMLAudioElement {
+    return this.audioEl;
   }
 
   mount(): void {
@@ -166,6 +180,12 @@ export class GemPlayer {
     this.pause();
     this.stopVisualizer();
     this.unregisterActivePlayback();
+    this.audioEl.remove();
+
+    const sink = document.getElementById('gemcity-audio-sink');
+    if (sink && sink.childElementCount === 0) {
+      sink.remove();
+    }
 
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();

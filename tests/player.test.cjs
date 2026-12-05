@@ -381,8 +381,8 @@ async function runTests() {
     });
     await flush();
 
-    const audio = el.querySelector('audio');
-    assert.ok(audio, 'Audio element should be mounted');
+    const audio = document.querySelector('#gemcity-audio-sink audio');
+    assert.ok(audio, 'Audio element should be mounted inside #gemcity-audio-sink');
 
     // Simulate real HTMLMediaElement play/pause state machine in jsdom
     let isPaused = true;
@@ -426,6 +426,58 @@ async function runTests() {
     assert.equal(playBtn.textContent, '⏸');
 
     await plugin.onUnload();
+    assert.equal(document.getElementById('gemcity-audio-sink'), null, 'Audio sink cleaned up on unload');
+  });
+
+  await test('CodeMirror keystroke widget rebuilds synchronously recycle the exact same GemPlayer card with zero flash', async () => {
+    setupDom();
+    const { api } = createMockNoterivApi({
+      'GemCity/Audio/typing.mp3': buildTestTaggedMp3Base64(),
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    assert.ok(document.body.classList.contains('gc-player-enabled'), 'body.gc-player-enabled suppresses native audio flash via CSS');
+
+    const lineEl = document.createElement('div');
+    lineEl.className = 'cm-line';
+    document.body.append(lineEl);
+
+    const makeNoterivEmbed = () => {
+      const span = document.createElement('span');
+      span.className = 'md-embed-wrapper md-embed-audio';
+      const audio = document.createElement('audio');
+      audio.className = 'md-embed-media md-embed-audio-player';
+      audio.setAttribute('data-local-media', '/mock-vault/GemCity/Audio/typing.mp3');
+      audio.setAttribute('title', 'typing.mp3');
+      span.append(audio);
+      return span;
+    };
+
+    // Initial render
+    lineEl.replaceChildren(makeNoterivEmbed());
+    await flush();
+
+    const originalHost = lineEl.querySelector('.gc-player-embed-host');
+    const originalAudio = document.querySelector('#gemcity-audio-sink audio');
+    assert.ok(originalHost, 'Initial GemPlayer host should mount');
+    assert.ok(originalAudio, 'Audio element should be in body sink');
+
+    // Simulate 5 rapid keystrokes where CodeMirror destroys and replaces the embed span each time
+    for (let k = 0; k < 5; k++) {
+      lineEl.replaceChildren(makeNoterivEmbed());
+      // Wait only a single microtask (MutationObserver callback — before paint, no setTimeout!)
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const currentHost = lineEl.querySelector('.gc-player-embed-host');
+      assert.equal(currentHost, originalHost, `Keystroke ${k + 1}: must synchronously recycle exact same GemPlayer host (zero flash!)`);
+      assert.equal(document.querySelectorAll('#gemcity-audio-sink audio').length, 1, 'Must never spawn duplicate audio elements');
+      assert.equal(document.querySelector('#gemcity-audio-sink audio'), originalAudio, 'Audio element must remain untouched in sink');
+    }
+
+    await plugin.onUnload();
+    assert.equal(document.body.classList.contains('gc-player-enabled'), false, 'body.gc-player-enabled removed on unload');
   });
 
   const failed = results.filter((r) => !r.ok).length;

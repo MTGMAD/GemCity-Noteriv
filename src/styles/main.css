@@ -734,7 +734,9 @@
   font-style: italic;
 }
 
-.gc-hidden-native-audio {
+.gc-hidden-native-audio,
+body.gc-player-enabled audio.md-embed-audio-player,
+body.gc-player-enabled audio[data-local-media] {
   display: none !important;
 }
 
