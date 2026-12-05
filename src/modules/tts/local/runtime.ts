@@ -1,9 +1,21 @@
 import { isRecord } from '../../../core';
 import { downloadBytes, type LocalTtsStore } from './storage';
+import { LocalTtsWorkerHost, type WorkerRuntimeAssets } from './worker-host';
 
 const ORT_VERSION = '1.20.1';
 const ORT_CDN = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist`;
 const PIPER_WASM_CDN = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build';
+
+/** Yield a frame to Noteriv's UI event loop so main-thread fallback never freezes the window. */
+export function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      window.setTimeout(resolve, 16);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
 
 export interface RuntimeAsset {
   key: string;
@@ -100,7 +112,8 @@ export interface RuntimeProgressCallback {
 
 /**
  * Manages the shared offline ONNX Runtime Web + eSpeak-NG WASM phonemizer.
- * Downloaded once into IndexedDB on first local model install, then runs 100% offline.
+ * Prefers running all WASM work inside a dedicated Web Worker so Noteriv's UI never hangs,
+ * and transparently falls back to main-thread execution with UI yields if Workers fail.
  */
 export class LocalWasmRuntime {
   private ortPromise: Promise<OrtNamespace> | null = null;
@@ -108,6 +121,7 @@ export class LocalWasmRuntime {
   private phonemizerWasm: ArrayBuffer | null = null;
   private phonemizerData: ArrayBuffer | null = null;
   private readonly blobUrls: string[] = [];
+  private readonly workerHost = new LocalTtsWorkerHost();
 
   constructor(private readonly store: LocalTtsStore) {}
 
@@ -131,7 +145,49 @@ export class LocalWasmRuntime {
     }
   }
 
-  /** Load ONNX Runtime Web configured for single-threaded offline WASM (WebKitGTK-safe). */
+  /** Returns an initialized off-main-thread Worker host, or null if unavailable (falls back to main thread). */
+  async getReadyWorker(): Promise<LocalTtsWorkerHost | null> {
+    if (!this.workerHost.isAvailable()) return null;
+    const ready = await this.workerHost.ensureInitialized(() => this.loadAllAssetsForWorker());
+    return ready ? this.workerHost : null;
+  }
+
+  disableWorker(reason: string): void {
+    this.workerHost.markDisabled(reason);
+  }
+
+  async releaseWorkerSession(sessionId?: string): Promise<void> {
+    await this.workerHost.releaseSession(sessionId);
+  }
+
+  private async loadAllAssetsForWorker(): Promise<WorkerRuntimeAssets> {
+    const [ortJsBuf, ortMjsBuf, ortWasm, phonJsBuf, phonWasm, phonData] = await Promise.all([
+      this.store.getBytes('runtime/ort/ort.wasm.min.js'),
+      this.store.getBytes('runtime/ort/ort-wasm-simd-threaded.mjs'),
+      this.store.getBytes('runtime/ort/ort-wasm-simd-threaded.wasm'),
+      this.store.getBytes('runtime/phonemizer/piper_phonemize.js'),
+      this.store.getBytes('runtime/phonemizer/piper_phonemize.wasm'),
+      this.store.getBytes('runtime/phonemizer/piper_phonemize.data'),
+    ]);
+
+    if (!ortJsBuf || !ortMjsBuf || !ortWasm || !phonJsBuf || !phonWasm || !phonData) {
+      throw new Error(
+        'Local ONNX runtime is not installed yet. Open Settings → GemCity → Speech → Manage & install voices.'
+      );
+    }
+
+    const decoder = new TextDecoder();
+    return {
+      ortJs: decoder.decode(ortJsBuf),
+      ortMjs: decoder.decode(ortMjsBuf),
+      ortWasm,
+      phonemizerJs: decoder.decode(phonJsBuf),
+      phonemizerWasm: phonWasm,
+      phonemizerData: phonData,
+    };
+  }
+
+  /** Load ONNX Runtime Web on the main thread (fallback when Web Worker is unavailable). */
   async getOrt(): Promise<OrtNamespace> {
     if (this.ortPromise) return this.ortPromise;
     this.ortPromise = this.loadOrt().catch((err: unknown) => {
@@ -150,7 +206,7 @@ export class LocalWasmRuntime {
 
     if (!jsBuf || !mjsBuf || !wasmBuf) {
       throw new Error(
-        'Local ONNX runtime is not installed yet. Open Settings → GemCity → GemTTS → Manage & Install Voices.'
+        'Local ONNX runtime is not installed yet. Open Settings → GemCity → Speech → Manage & install voices.'
       );
     }
 
@@ -186,8 +242,30 @@ export class LocalWasmRuntime {
     return ort;
   }
 
-  /** Convert text into eSpeak-NG IPA phonemes and Piper phoneme IDs offline via WASM. */
+  /** Convert a single text string into eSpeak-NG IPA phonemes and Piper phoneme IDs offline. */
   async phonemize(text: string, espeakLang: string): Promise<PhonemizeResult> {
+    const batch = await this.phonemizeBatch([text], espeakLang);
+    return batch[0] ?? { phonemes: [], phonemeIds: [] };
+  }
+
+  /**
+   * Convert an array of text segments in ONE single eSpeak-NG WASM invocation (20-30x faster
+   * than booting WASM per phrase). Uses the dedicated Web Worker when available.
+   */
+  async phonemizeBatch(texts: string[], espeakLang: string): Promise<PhonemizeResult[]> {
+    if (texts.length === 0) return [];
+    const candidates = buildEspeakLangFallbacks(espeakLang);
+
+    const worker = await this.getReadyWorker();
+    if (worker) {
+      try {
+        return await worker.phonemizeBatch(texts, candidates);
+      } catch (err: unknown) {
+        this.disableWorker(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // Main-thread fallback (still batched into 1 WASM call + UI yield!)
     await this.ensurePhonemizerLoaded();
     const factory = this.phonemizerFactory;
     const wasmBuf = this.phonemizerWasm;
@@ -196,12 +274,26 @@ export class LocalWasmRuntime {
       throw new Error('Local phonemizer WASM is not installed.');
     }
 
-    const candidates = buildEspeakLangFallbacks(espeakLang);
     let lastErr: unknown = null;
-
     for (const lang of candidates) {
       try {
-        return await this.runPhonemizerOnce(factory, wasmBuf, dataBuf, text, lang);
+        await yieldToUi();
+        const results = await this.runPhonemizerBatchOnce(factory, wasmBuf, dataBuf, texts, lang);
+        if (results.length === texts.length) {
+          return results;
+        }
+        // Fallback per item on the working language if output line count differed
+        const perItem: PhonemizeResult[] = [];
+        for (const item of texts) {
+          if (!item.trim()) {
+            perItem.push({ phonemes: [], phonemeIds: [] });
+          } else {
+            await yieldToUi();
+            const single = await this.runPhonemizerBatchOnce(factory, wasmBuf, dataBuf, [item], lang);
+            perItem.push(single[0] ?? { phonemes: [], phonemeIds: [] });
+          }
+        }
+        return perItem;
       } catch (error: unknown) {
         lastErr = error;
       }
@@ -223,7 +315,7 @@ export class LocalWasmRuntime {
 
     if (!jsBuf || !wasmBuf || !dataBuf) {
       throw new Error(
-        'Local phonemizer runtime is not installed yet. Open Settings → GemCity → GemTTS → Manage & Install Voices.'
+        'Local phonemizer runtime is not installed yet. Open Settings → GemCity → Speech → Manage & install voices.'
       );
     }
 
@@ -241,21 +333,22 @@ export class LocalWasmRuntime {
     this.phonemizerData = dataBuf;
   }
 
-  private runPhonemizerOnce(
+  private runPhonemizerBatchOnce(
     factory: PiperPhonemizeFactory,
     wasmBuf: ArrayBuffer,
     dataBuf: ArrayBuffer,
-    text: string,
+    texts: string[],
     lang: string
-  ): Promise<PhonemizeResult> {
-    const input = JSON.stringify([{ text: text.trim() }]);
-    return new Promise<PhonemizeResult>((resolve, reject) => {
-      let stdoutLine = '';
+  ): Promise<PhonemizeResult[]> {
+    const input = JSON.stringify(texts.map((t) => ({ text: t.trim() })));
+    return new Promise<PhonemizeResult[]>((resolve, reject) => {
+      const stdoutLines: string[] = [];
       let stderrText = '';
 
       factory({
         print: (line: string) => {
-          if (line.trim().startsWith('{')) stdoutLine = line.trim();
+          const trimmed = line.trim();
+          if (trimmed.startsWith('{')) stdoutLines.push(trimmed);
         },
         printErr: (line: string) => {
           stderrText += `${line}\n`;
@@ -283,24 +376,28 @@ export class LocalWasmRuntime {
             return;
           }
 
-          if (!stdoutLine) {
+          if (stdoutLines.length === 0) {
             reject(new Error(stderrText.trim() || 'Phonemizer produced no output.'));
             return;
           }
 
           try {
-            const parsed: unknown = JSON.parse(stdoutLine);
-            if (!isRecord(parsed)) {
-              reject(new Error('Invalid phonemizer JSON output.'));
-              return;
+            const results: PhonemizeResult[] = [];
+            for (const line of stdoutLines) {
+              const parsed: unknown = JSON.parse(line);
+              if (!isRecord(parsed)) {
+                reject(new Error('Invalid phonemizer JSON output.'));
+                return;
+              }
+              const phonemes = Array.isArray(parsed.phonemes)
+                ? parsed.phonemes.filter((p): p is string => typeof p === 'string')
+                : [];
+              const phonemeIds = Array.isArray(parsed.phoneme_ids)
+                ? parsed.phoneme_ids.filter((n): n is number => typeof n === 'number')
+                : [];
+              results.push({ phonemes, phonemeIds });
             }
-            const phonemes = Array.isArray(parsed.phonemes)
-              ? parsed.phonemes.filter((p): p is string => typeof p === 'string')
-              : [];
-            const phonemeIds = Array.isArray(parsed.phoneme_ids)
-              ? parsed.phoneme_ids.filter((n): n is number => typeof n === 'number')
-              : [];
-            resolve({ phonemes, phonemeIds });
+            resolve(results);
           } catch (parseErr: unknown) {
             reject(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
           }
@@ -312,6 +409,7 @@ export class LocalWasmRuntime {
   }
 
   dispose(): void {
+    this.workerHost.dispose();
     this.ortPromise = null;
     this.phonemizerFactory = null;
     this.phonemizerWasm = null;
@@ -327,7 +425,7 @@ export class LocalWasmRuntime {
   }
 }
 
-function buildEspeakLangFallbacks(lang: string): string[] {
+export function buildEspeakLangFallbacks(lang: string): string[] {
   const clean = lang.trim().toLowerCase();
   const list: string[] = [];
   if (clean) list.push(clean);

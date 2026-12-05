@@ -21,6 +21,7 @@ function getAudioContextCtor(): AudioContextCtor | null {
 }
 
 let sharedWakeCtx: AudioContext | null = null;
+let suspendTimer: number | null = null;
 let lastAudioActiveAt = 0;
 
 /** Record that audio is actively playing (or just finished/paused), keeping the sink marked warm. */
@@ -50,11 +51,18 @@ export async function wakeAudioOutput(): Promise<void> {
   }
 
   try {
+    if (suspendTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(suspendTimer);
+      suspendTimer = null;
+    }
     if (!sharedWakeCtx || sharedWakeCtx.state === 'closed') {
       sharedWakeCtx = new Ctor();
     }
     if (sharedWakeCtx.state === 'suspended') {
-      await sharedWakeCtx.resume();
+      await Promise.race([
+        sharedWakeCtx.resume(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
+      ]);
     }
 
     const sampleRate = sharedWakeCtx.sampleRate || 44100;
@@ -72,6 +80,15 @@ export async function wakeAudioOutput(): Promise<void> {
     source.connect(sharedWakeCtx.destination);
     source.start();
 
+    // Release the WebAudio thread right after the pulse finishes so it never contends with GStreamer.
+    const ctxRef = sharedWakeCtx;
+    suspendTimer = window.setTimeout(() => {
+      suspendTimer = null;
+      if (ctxRef === sharedWakeCtx && ctxRef.state === 'running' && typeof ctxRef.suspend === 'function') {
+        void ctxRef.suspend().catch(() => undefined);
+      }
+    }, Math.round(SILENT_PULSE_SEC * 1000) + 120);
+
     await new Promise<void>((resolve) => {
       window.setTimeout(resolve, WAKE_DELAY_MS);
     });
@@ -84,6 +101,10 @@ export async function wakeAudioOutput(): Promise<void> {
 
 /** Close the shared wake AudioContext when the plugin unloads. */
 export function disposeAudioWake(): void {
+  if (suspendTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(suspendTimer);
+    suspendTimer = null;
+  }
   if (sharedWakeCtx && sharedWakeCtx.state !== 'closed') {
     void sharedWakeCtx.close().catch(() => undefined);
   }

@@ -658,7 +658,9 @@ export class GemAudioPlayerModule implements GemModule {
           m.target instanceof HTMLElement ? m.target : m.target.parentElement;
         if (
           targetEl &&
-          targetEl.closest('.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink')
+          targetEl.closest(
+            '.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink, .gc-notice-host'
+          )
         ) {
           continue;
         }

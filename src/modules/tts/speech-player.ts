@@ -496,25 +496,37 @@ export class SpeechPlayer {
 
     const settings = this.ctx.settings.get();
     const speed = settings.ttsSpeed;
-    const chunks = TextChunker.chunkText(text, settings.ttsChunkStrategy, this.getChunkSize(provider));
+    const isLocalInApp =
+      provider.id === 'local' &&
+      (settings.speechLocal.mode === 'kokoro' || settings.speechLocal.mode === 'piper');
+    const maxChunkSize = isLocalInApp
+      ? Math.min(400, this.getChunkSize(provider))
+      : this.getChunkSize(provider);
+    const chunks = TextChunker.chunkText(text, settings.ttsChunkStrategy, maxChunkSize);
     if (chunks.length === 0) throw new Error('No speakable text to export.');
 
     const parts = new Array<SpeechAudio>(chunks.length);
     const abort = new AbortController();
     let next = 0;
     let completed = 0;
+    const concurrency = isLocalInApp ? 1 : EXPORT_CONCURRENCY;
 
     const worker = async () => {
       while (next < chunks.length) {
         const i = next++;
         parts[i] = await this.getAudio(speaker, chunks[i], abort.signal, speed);
         onProgress(++completed, chunks.length);
+        // Yield briefly after each chunk so Noteriv paints progress and handles input smoothly
+        await new Promise<void>((resolve) => {
+          const timerFn = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+          timerFn(resolve, 0);
+        });
       }
     };
 
     try {
       await Promise.all(
-        Array.from({ length: Math.min(EXPORT_CONCURRENCY, chunks.length) }, worker)
+        Array.from({ length: Math.min(concurrency, chunks.length) }, worker)
       );
     } catch (error: unknown) {
       abort.abort();
@@ -537,7 +549,7 @@ export class SpeechPlayer {
       startTime += duration;
     }
     if (audioCtx) {
-      await (audioCtx as AudioContext).close().catch(() => undefined);
+      void (audioCtx as AudioContext).close().catch(() => undefined);
     }
 
     const merged = await toMp3(joinAudio(parts));

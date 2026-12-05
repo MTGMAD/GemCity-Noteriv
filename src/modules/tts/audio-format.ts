@@ -167,7 +167,81 @@ function joinBytes(parts: Uint8Array[]): ArrayBuffer {
   return out.buffer;
 }
 
-/** Compute audio duration in seconds (exact for WAV, decoded for MP3 with pace fallback). */
+const MPEG1_L3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MPEG2_L3_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const MPEG1_RATES = [44100, 48000, 32000, 0];
+const MPEG2_RATES = [22050, 24000, 16000, 0];
+const MPEG25_RATES = [11025, 12000, 8000, 0];
+
+/**
+ * Pure-JS MPEG Layer III duration calculator (0ms, never invokes WebKitGTK AudioContext.decodeAudioData).
+ * Returns exact duration in seconds, or null if no valid MP3 frames are found.
+ */
+export function getMp3Duration(buffer: ArrayBuffer): number | null {
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.length;
+  if (len < 4) return null;
+
+  let pos = 0;
+  // Skip optional ID3v2 header
+  if (len >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const tagSize =
+      ((bytes[6] & 0x7f) << 21) |
+      ((bytes[7] & 0x7f) << 14) |
+      ((bytes[8] & 0x7f) << 7) |
+      (bytes[9] & 0x7f);
+    pos = 10 + tagSize;
+  }
+
+  let totalDuration = 0;
+  let frames = 0;
+
+  while (pos + 4 <= len) {
+    if (bytes[pos] !== 0xff || (bytes[pos + 1] & 0xe0) !== 0xe0) {
+      pos++;
+      continue;
+    }
+    const versionBits = (bytes[pos + 1] >> 3) & 0x03;
+    const layerBits = (bytes[pos + 1] >> 1) & 0x03;
+    const bitrateIdx = (bytes[pos + 2] >> 4) & 0x0f;
+    const rateIdx = (bytes[pos + 2] >> 2) & 0x03;
+    const padding = (bytes[pos + 2] >> 1) & 0x01;
+
+    if (versionBits === 1 || layerBits !== 1 || bitrateIdx === 0 || bitrateIdx === 15 || rateIdx === 3) {
+      pos++;
+      continue;
+    }
+
+    const isMpeg1 = versionBits === 3;
+    const bitrateKbps = isMpeg1 ? MPEG1_L3_BITRATES[bitrateIdx] : MPEG2_L3_BITRATES[bitrateIdx];
+    const sampleRate = isMpeg1
+      ? MPEG1_RATES[rateIdx]
+      : versionBits === 2
+        ? MPEG2_RATES[rateIdx]
+        : MPEG25_RATES[rateIdx];
+
+    if (!bitrateKbps || !sampleRate) {
+      pos++;
+      continue;
+    }
+
+    const samplesPerFrame = isMpeg1 ? 1152 : 576;
+    const coeff = isMpeg1 ? 144 : 72;
+    const frameLen = Math.floor((coeff * bitrateKbps * 1000) / sampleRate) + padding;
+    if (frameLen < 4 || pos + frameLen > len) {
+      // Last partial/truncated frame — still count if we had valid frames
+      break;
+    }
+
+    totalDuration += samplesPerFrame / sampleRate;
+    frames++;
+    pos += frameLen;
+  }
+
+  return frames > 0 && Number.isFinite(totalDuration) && totalDuration > 0 ? totalDuration : null;
+}
+
+/** Compute audio duration in seconds (instant for WAV/MP3, timeout-guarded decode fallback). */
 export async function getDuration(
   audio: SpeechAudio,
   text: string,
@@ -179,11 +253,23 @@ export async function getDuration(
       return Math.max(0.1, (audio.data.byteLength - WAV_HEADER_SIZE) / 2 / rate);
     }
   }
+  if (audio.mimeType === 'audio/mpeg') {
+    const mp3Dur = getMp3Duration(audio.data);
+    if (mp3Dur !== null) {
+      return Math.max(0.1, mp3Dur);
+    }
+  }
   try {
     const ctx = getContext();
     if (ctx) {
-      const decoded = await ctx.decodeAudioData(audio.data.slice(0));
-      if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
+      const decoded = await Promise.race([
+        ctx.decodeAudioData(audio.data.slice(0)),
+        new Promise<null>((resolve) => {
+          const timerFn = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+          timerFn(() => resolve(null), 3000);
+        }),
+      ]);
+      if (decoded && Number.isFinite(decoded.duration) && decoded.duration > 0) {
         return decoded.duration;
       }
     }

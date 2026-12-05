@@ -134,7 +134,7 @@ export class VaultAdapter {
     if (bridge?.readBinaryFile && abs) {
       try {
         const b64 = await bridge.readBinaryFile(abs);
-        return b64 !== null;
+        return typeof b64 === 'string' && b64.length > 0;
       } catch {
         return false;
       }

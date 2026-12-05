@@ -8,7 +8,13 @@ import {
   parsePiperVoicesJson,
   type PiperVoiceInfo,
 } from './catalog';
-import type { LocalWasmRuntime, OrtSession, OrtTensor, RuntimeProgressCallback } from './runtime';
+import {
+  yieldToUi,
+  type LocalWasmRuntime,
+  type OrtSession,
+  type OrtTensor,
+  type RuntimeProgressCallback,
+} from './runtime';
 import { downloadBytes, type LocalTtsStore } from './storage';
 
 const PIPER_CATALOG_CACHE_KEY = 'piper/catalog.json';
@@ -298,11 +304,7 @@ export class PiperLocalEngine {
       );
     }
 
-    const [ort, session, config] = await Promise.all([
-      this.runtime.getOrt(),
-      this.getSession(voiceKey),
-      this.loadConfig(voiceKey),
-    ]);
+    const config = await this.loadConfig(voiceKey);
     if (signal?.aborted) throw new Error('Cancelled');
 
     const phonemized = await this.runtime.phonemize(text, config.espeak.voice);
@@ -323,6 +325,51 @@ export class PiperLocalEngine {
     const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
     const effectiveLengthScale = config.inference.length_scale / clampedSpeed;
 
+    const hasSpeakers =
+      (config.num_speakers ?? 1) > 1 ||
+      (config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0);
+    const speakerId = hasSpeakers
+      ? parsed.speaker && config.speaker_id_map && parsed.speaker in config.speaker_id_map
+        ? config.speaker_id_map[parsed.speaker]
+        : 0
+      : null;
+
+    const sessionId = `piper:${voiceKey}`;
+
+    // 1. Preferred path: run ONNX Runtime Web completely off the UI thread in the Web Worker
+    const worker = await this.runtime.getReadyWorker();
+    if (worker) {
+      try {
+        await worker.ensureSession(sessionId, async () => {
+          const modelBuf = await this.store.getBytes(PiperLocalEngine.onnxKey(voiceKey));
+          if (!modelBuf) throw new Error(`Piper voice "${voiceKey}" model not found in local storage.`);
+          return modelBuf;
+        });
+        if (signal?.aborted) throw new Error('Cancelled');
+        const waveform = await worker.runPiper(
+          sessionId,
+          ids,
+          config.inference.noise_scale,
+          effectiveLengthScale,
+          config.inference.noise_w,
+          speakerId
+        );
+        const pcm = float32ToInt16Pcm(waveform);
+        return {
+          data: pcmToWav(pcm, config.audio.sample_rate),
+          mimeType: 'audio/wav',
+        };
+      } catch (err: unknown) {
+        if (signal?.aborted) throw new Error('Cancelled');
+        this.runtime.disableWorker(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // 2. Main-thread fallback with explicit UI yields so Noteriv never hangs
+    await yieldToUi();
+    const [ort, session] = await Promise.all([this.runtime.getOrt(), this.getSession(voiceKey)]);
+    if (signal?.aborted) throw new Error('Cancelled');
+
     const feeds: Record<string, OrtTensor> = {
       input: new ort.Tensor('int64', BigInt64Array.from(ids, (n) => BigInt(n)), [1, ids.length]),
       input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
@@ -332,18 +379,11 @@ export class PiperLocalEngine {
         [3]
       ),
     };
-
-    const hasSpeakers =
-      (config.num_speakers ?? 1) > 1 ||
-      (config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0);
-    if (hasSpeakers) {
-      const sidNum =
-        parsed.speaker && config.speaker_id_map && parsed.speaker in config.speaker_id_map
-          ? config.speaker_id_map[parsed.speaker]
-          : 0;
-      feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(sidNum)]), [1]);
+    if (speakerId !== null) {
+      feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(speakerId)]), [1]);
     }
 
+    await yieldToUi();
     const outputs = await session.run(feeds);
     const audioTensor = outputs.output ?? outputs.audio ?? Object.values(outputs)[0];
     if (!audioTensor || !(audioTensor.data instanceof Float32Array)) {
@@ -351,6 +391,7 @@ export class PiperLocalEngine {
     }
 
     const pcm = float32ToInt16Pcm(audioTensor.data);
+    await yieldToUi();
     return {
       data: pcmToWav(pcm, config.audio.sample_rate),
       mimeType: 'audio/wav',
@@ -384,6 +425,9 @@ export class PiperLocalEngine {
   }
 
   private async releaseSession(): Promise<void> {
+    if (this.sessionVoiceKey) {
+      await this.runtime.releaseWorkerSession(`piper:${this.sessionVoiceKey}`);
+    }
     if (this.session?.release) {
       await this.session.release().catch(() => undefined);
     }

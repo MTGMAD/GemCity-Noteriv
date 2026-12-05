@@ -659,6 +659,182 @@ async function runTests() {
     }
   });
 
+  await test('Kokoro batches multi-punctuation phonemization into 1 WASM boot and MP3 export never hangs on stalled decodeAudioData', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const origCreateObjectURL = global.URL.createObjectURL;
+    const origRevokeObjectURL = global.URL.revokeObjectURL;
+    const origAudioContext = global.AudioContext;
+
+    global.URL.createObjectURL = () => 'blob:mock-batch-test';
+    global.URL.revokeObjectURL = () => {};
+
+    // Simulate a WebKitGTK AudioContext whose decodeAudioData & close NEVER resolve
+    let decodeCalls = 0;
+    class HangingAudioContext {
+      decodeAudioData() {
+        decodeCalls++;
+        return new Promise(() => {});
+      }
+      close() {
+        return new Promise(() => {});
+      }
+    }
+    global.AudioContext = HangingAudioContext;
+    global.window.AudioContext = HangingAudioContext;
+
+    const writtenBinary = new Map();
+    global.window.electronAPI = {
+      createDir: async () => true,
+      writeBinaryFile: async (absPath, b64) => {
+        writtenBinary.set(absPath, b64);
+        return true;
+      },
+    };
+
+    // Valid MPEG-1 Layer III 128kbps 44100Hz frame (417 bytes): 0xFF 0xFB 0x90 0x00 + 413 zero bytes
+    const validMp3Frame = new Uint8Array(417 * 10);
+    for (let f = 0; f < 10; f++) {
+      const off = f * 417;
+      validMp3Frame[off] = 0xff;
+      validMp3Frame[off + 1] = 0xfb;
+      validMp3Frame[off + 2] = 0x90;
+      validMp3Frame[off + 3] = 0x00;
+    }
+
+    let phonemizerBoots = 0;
+    global.__gcCountPhonemizeBoot = () => {
+      phonemizerBoots++;
+    };
+
+    const fakeOrtJs = `
+      class InferenceSession {
+        static async create() {
+          return {
+            run: async function() {
+              return { waveform: { data: new Float32Array(2400).fill(0.05), dims: [2400], type: 'float32' } };
+            },
+            release: async function() {}
+          };
+        }
+      }
+      var ort = {
+        env: { wasm: {} },
+        Tensor: function(type, data, dims) { this.type = type; this.data = data; this.dims = dims; },
+        InferenceSession: InferenceSession
+      };
+    `;
+    const fakePhonemizeJs = `
+      function createPiperPhonemize(opts) {
+        globalThis.__gcCountPhonemizeBoot();
+        return Promise.resolve({
+          callMain: function(args) {
+            const idx = args.indexOf('--input');
+            const items = idx >= 0 ? JSON.parse(args[idx + 1]) : [{ text: '' }];
+            for (const _item of items) {
+              opts.print(JSON.stringify({ phonemes: ['h', 'e', 'l', 'o'], phoneme_ids: [1, 20, 0, 2] }));
+            }
+          }
+        });
+      }
+    `;
+    const fakeTokenizer = JSON.stringify({ model: { vocab: { h: 10, e: 11, l: 12, o: 13 } } });
+    const fakeStyleVec = new Float32Array(510 * 256).buffer;
+    const toBuf = (str) => new TextEncoder().encode(str).buffer;
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.openai.com/v1/audio/speech')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'audio/mpeg' },
+          arrayBuffer: async () => validMp3Frame.buffer.slice(0),
+        };
+      }
+      let buf = new Uint8Array([1, 2, 3, 4]).buffer;
+      if (u.endsWith('ort.wasm.min.js')) buf = toBuf(fakeOrtJs);
+      else if (u.endsWith('piper_phonemize.js')) buf = toBuf(fakePhonemizeJs);
+      else if (u.endsWith('tokenizer.json')) buf = toBuf(fakeTokenizer);
+      else if (u.endsWith('.bin')) buf = fakeStyleVec;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === 'content-length' ? String(buf.byteLength) : 'application/octet-stream') },
+        arrayBuffer: async () => buf,
+      };
+    };
+
+    try {
+      // 1. OpenAI MP3 export must complete immediately without hanging on HangingAudioContext!
+      const openaiSaved = JSON.stringify({
+        openAiApiKey: 'sk-test-key',
+        speechProvider: 'openai',
+        ttsVoice: 'alloy',
+      });
+      const env1 = createMockNoterivApi({ '.noteriv/plugins/gemcity/data.json': openaiSaved });
+      env1.state.setSelection('First sentence! Second sentence? Third, fourth, fifth sentence.');
+      const plugin1 = loadBuiltPlugin();
+      await plugin1.onLoad(env1.api);
+      await env1.state.commands.get('tts-export-audio').callback();
+      await flush();
+
+      assert.equal(writtenBinary.size, 1, 'OpenAI MP3 export must succeed without hanging');
+      assert.equal(decodeCalls, 0, 'Pure-JS MP3 duration parser must avoid AudioContext.decodeAudioData completely');
+      await plugin1.onUnload();
+
+      // 2. Kokoro export of multi-punctuation text must batch into ONE single phonemizer boot!
+      const kokoroSaved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'kokoro', voice: 'af_heart', kokoroQuality: 'q8' },
+      });
+      const env2 = createMockNoterivApi({ '.noteriv/plugins/gemcity/data.json': kokoroSaved });
+      env2.state.setSelection('One, two, three; four: five! Six? Seven, eight, nine.');
+      const plugin2 = loadBuiltPlugin();
+      await plugin2.onLoad(env2.api);
+
+      const container = document.createElement('div');
+      document.body.append(container);
+      const cleanup = env2.state.settingsTabs.get('settings').render(container);
+      container.querySelector('.gc-tab[data-tab="tts"]').click();
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent.includes('Manage & install voices'))
+        .click();
+      const modal = document.querySelector('.gc-modal');
+      Array.from(modal.querySelectorAll('.gc-local-voice-row button'))
+        .find((b) => b.textContent === 'Install')
+        .click();
+      await new Promise((r) => setTimeout(r, 150));
+
+      phonemizerBoots = 0;
+      await env2.state.commands.get('tts-export-audio').callback();
+      await flush();
+
+      assert.equal(writtenBinary.size, 2, 'Kokoro export must write MP3');
+      assert.equal(
+        phonemizerBoots,
+        1,
+        `Multi-punctuation chunk must boot piper_phonemize ONCE (batched), got ${phonemizerBoots}`
+      );
+
+      if (typeof cleanup === 'function') cleanup();
+      await plugin2.onUnload();
+    } finally {
+      delete global.__gcCountPhonemizeBoot;
+      global.fetch = origFetch;
+      global.URL.createObjectURL = origCreateObjectURL;
+      global.URL.revokeObjectURL = origRevokeObjectURL;
+      if (origAudioContext === undefined) {
+        delete global.AudioContext;
+        delete global.window.AudioContext;
+      } else {
+        global.AudioContext = origAudioContext;
+        global.window.AudioContext = origAudioContext;
+      }
+      delete global.window.electronAPI;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

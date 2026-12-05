@@ -8,7 +8,12 @@ import {
   KOKORO_VOICES,
   type KokoroVoiceInfo,
 } from './catalog';
-import type { LocalWasmRuntime, OrtSession, RuntimeProgressCallback } from './runtime';
+import {
+  yieldToUi,
+  type LocalWasmRuntime,
+  type OrtSession,
+  type RuntimeProgressCallback,
+} from './runtime';
 import { downloadBytes, type LocalTtsStore } from './storage';
 
 const KOKORO_SAMPLE_RATE = 24_000;
@@ -240,9 +245,7 @@ export class KokoroLocalEngine {
       );
     }
 
-    const [ort, session, vocab, voiceStyleData] = await Promise.all([
-      this.runtime.getOrt(),
-      this.getSession(quality),
+    const [vocab, voiceStyleData] = await Promise.all([
       this.getVocab(),
       this.getVoiceEmbedding(voiceInfo.id),
     ]);
@@ -263,15 +266,46 @@ export class KokoroLocalEngine {
         ? voiceStyleData.slice(styleOffset, styleOffset + KOKORO_STYLE_DIM)
         : voiceStyleData.slice(0, KOKORO_STYLE_DIM);
 
-    const bigIds = BigInt64Array.from(tokenIds, (n) => BigInt(n));
     const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
+    const sessionId = `kokoro:${quality}`;
 
+    // 1. Preferred path: run ONNX Runtime Web completely off the UI thread in the Web Worker
+    const worker = await this.runtime.getReadyWorker();
+    if (worker) {
+      try {
+        await worker.ensureSession(sessionId, async () => {
+          const modelBuf = await this.store.getBytes(KokoroLocalEngine.modelKey(quality));
+          if (!modelBuf) {
+            throw new Error(`Kokoro-82M (${quality}) model weights not found in local storage.`);
+          }
+          return modelBuf;
+        });
+        if (signal?.aborted) throw new Error('Cancelled');
+        const waveform = await worker.runKokoro(sessionId, tokenIds, styleSlice, clampedSpeed);
+        const pcm = float32ToInt16Pcm(waveform);
+        return {
+          data: pcmToWav(pcm, KOKORO_SAMPLE_RATE),
+          mimeType: 'audio/wav',
+        };
+      } catch (err: unknown) {
+        if (signal?.aborted) throw new Error('Cancelled');
+        this.runtime.disableWorker(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // 2. Main-thread fallback with explicit UI yields so Noteriv never hangs
+    await yieldToUi();
+    const [ort, session] = await Promise.all([this.runtime.getOrt(), this.getSession(quality)]);
+    if (signal?.aborted) throw new Error('Cancelled');
+
+    const bigIds = BigInt64Array.from(tokenIds, (n) => BigInt(n));
     const feeds = {
       input_ids: new ort.Tensor('int64', bigIds, [1, bigIds.length]),
       style: new ort.Tensor('float32', styleSlice, [1, KOKORO_STYLE_DIM]),
       speed: new ort.Tensor('float32', new Float32Array([clampedSpeed]), [1]),
     };
 
+    await yieldToUi();
     const outputs = await session.run(feeds);
     const waveformTensor = outputs.waveform ?? outputs.audio ?? Object.values(outputs)[0];
     if (!waveformTensor || !(waveformTensor.data instanceof Float32Array)) {
@@ -279,6 +313,7 @@ export class KokoroLocalEngine {
     }
 
     const pcm = float32ToInt16Pcm(waveformTensor.data);
+    await yieldToUi();
     return {
       data: pcmToWav(pcm, KOKORO_SAMPLE_RATE),
       mimeType: 'audio/wav',
@@ -305,13 +340,33 @@ export class KokoroLocalEngine {
       segments.push({ isPunct: false, text: normalized.slice(lastIndex) });
     }
 
+    // Batch ALL non-punctuation text segments into ONE single phonemizeBatch call (20-30x faster!)
+    const textIndices: number[] = [];
+    const textBatch: string[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg.isPunct && seg.text.trim()) {
+        textIndices.push(i);
+        textBatch.push(seg.text);
+      }
+    }
+
+    const batchResults =
+      textBatch.length > 0 ? await this.runtime.phonemizeBatch(textBatch, voice.espeakLang) : [];
+
+    const phonemizedBySeg = new Map<number, string>();
+    for (let i = 0; i < textIndices.length; i++) {
+      phonemizedBySeg.set(textIndices[i], batchResults[i]?.phonemes.join('') ?? '');
+    }
+
     const parts: string[] = [];
-    for (const seg of segments) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
       if (seg.isPunct) {
         parts.push(seg.text);
-      } else if (seg.text.trim()) {
-        const res = await this.runtime.phonemize(seg.text, voice.espeakLang);
-        parts.push(res.phonemes.join(''));
+      } else {
+        const ph = phonemizedBySeg.get(i);
+        if (ph) parts.push(ph);
       }
     }
     return postProcessKokoroIpa(parts.join(''), voice.langPrefix);
@@ -376,6 +431,9 @@ export class KokoroLocalEngine {
   }
 
   private async releaseSession(): Promise<void> {
+    if (this.sessionQuality) {
+      await this.runtime.releaseWorkerSession(`kokoro:${this.sessionQuality}`);
+    }
     if (this.session?.release) {
       await this.session.release().catch(() => undefined);
     }

@@ -151,9 +151,9 @@ export async function exportSelectionToAudio(
     let lastNotifiedPct = -1;
     const { audio, timings } = await player.export(cleanText, (completed, total) => {
       const pct = Math.round((completed / total) * 100);
-      if (completed === total || pct - lastNotifiedPct >= 25) {
+      if (completed === total || total <= 10 || pct - lastNotifiedPct >= 10) {
         lastNotifiedPct = pct;
-        ctx.notify(`GemTTS: Exporting audio ${completed}/${total} (${pct}%)…`, 2000);
+        ctx.notify(`GemTTS: Exporting audio ${completed}/${total} (${pct}%)…`, 2500);
       }
     });
 
@@ -164,7 +164,7 @@ export async function exportSelectionToAudio(
     const tagged = addTags(audio.data, makeExportTags(source, cleanText, timings, now));
 
     let mp3Path = `${folder}/${baseName}.mp3`;
-    for (let i = 1; await ctx.vault.exists(mp3Path); i++) {
+    for (let i = 1; i <= 999 && (await ctx.vault.exists(mp3Path)); i++) {
       mp3Path = `${folder}/${baseName}-${i}.mp3`;
     }
     const gemsPath = mp3Path.replace(/\.[^.]+$/, '.gems.json');
