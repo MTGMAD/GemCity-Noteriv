@@ -3,7 +3,10 @@ import {
   asyncHandler,
   confirmAction,
   getErrorMessage,
+  markAudioActive,
+  needsAudioWake,
   normalizeVaultPath,
+  wakeAudioOutput,
   type PluginContext,
 } from '../../core';
 import type { ActivePlayback, GemsTimingChunk, GemsTimingData } from '../../types';
@@ -99,6 +102,8 @@ export class GemPlayer {
 
   private activePortal: { el: HTMLElement; cleanup: () => void } | null = null;
   private activeBridge: ActivePlayback | null = null;
+  private playToken = 0;
+  private isStarting = false;
   private destroyed = false;
   private waveformSeeds: number[] = [];
 
@@ -549,16 +554,19 @@ export class GemPlayer {
     this.audioEl.addEventListener('play', () => {
       this.playBtn.textContent = '⏸';
       this.playBtn.setAttribute('aria-label', 'Pause');
+      markAudioActive();
       this.registerActivePlayback();
       this.startVisualizer();
     });
     this.audioEl.addEventListener('playing', () => {
+      markAudioActive();
       if (Math.abs(this.audioEl.playbackRate - this.currentSpeed) > 0.01) {
         this.audioEl.defaultPlaybackRate = this.currentSpeed;
         this.audioEl.playbackRate = this.currentSpeed;
       }
     });
     this.audioEl.addEventListener('pause', () => {
+      markAudioActive();
       this.playBtn.textContent = '▶';
       this.playBtn.setAttribute('aria-label', 'Play');
       this.stopVisualizer();
@@ -566,6 +574,7 @@ export class GemPlayer {
       this.ctx.events.emit('playback-changed', this.ctx.activePlayback);
     });
     this.audioEl.addEventListener('ended', () => {
+      markAudioActive();
       this.handleEnded();
     });
   }
@@ -639,7 +648,7 @@ export class GemPlayer {
     }, 150);
   }
 
-  start(): void {
+  private beginAudioPlay(): void {
     if (this.destroyed) return;
     if (this.currentGain > 1.0 && !this.gainNode) {
       this.ensureGainGraph();
@@ -649,6 +658,7 @@ export class GemPlayer {
     }
     this.audioEl.defaultPlaybackRate = this.currentSpeed;
     this.audioEl.playbackRate = this.currentSpeed;
+    markAudioActive();
     const promise = this.audioEl.play();
     if (promise && typeof promise.catch === 'function') {
       promise.catch((error: unknown) => {
@@ -661,18 +671,48 @@ export class GemPlayer {
     }
   }
 
+  start(): void {
+    if (this.destroyed) return;
+    const token = ++this.playToken;
+
+    if (needsAudioWake()) {
+      this.isStarting = true;
+      this.playBtn.textContent = '⏸';
+      this.playBtn.setAttribute('aria-label', 'Pause');
+      this.registerActivePlayback();
+      void wakeAudioOutput().then(() => {
+        if (this.destroyed || token !== this.playToken) return;
+        this.isStarting = false;
+        this.beginAudioPlay();
+      });
+      return;
+    }
+
+    this.isStarting = false;
+    this.beginAudioPlay();
+  }
+
   pause(): void {
+    this.playToken++;
+    if (this.isStarting) {
+      this.isStarting = false;
+      this.playBtn.textContent = '▶';
+      this.playBtn.setAttribute('aria-label', 'Play');
+      this.ctx.events.emit('playback-changed', this.ctx.activePlayback);
+    }
     this.audioEl.pause();
   }
 
   stop(): void {
+    this.playToken++;
+    this.isStarting = false;
     this.pause();
     this.audioEl.currentTime = 0;
     this.handleEnded();
   }
 
   togglePlayPause(): void {
-    if (this.audioEl.paused) {
+    if (this.audioEl.paused && !this.isStarting) {
       this.start();
     } else {
       this.pause();
@@ -723,8 +763,8 @@ export class GemPlayer {
         stop: () => this.stop(),
         skipForward: (s) => this.skipForward(s),
         skipBackward: (s) => this.skipBackward(s),
-        isPlaying: () => !this.audioEl.paused,
-        isPaused: () => this.audioEl.paused && this.audioEl.currentTime > 0,
+        isPlaying: () => this.isStarting || !this.audioEl.paused,
+        isPaused: () => !this.isStarting && this.audioEl.paused && this.audioEl.currentTime > 0,
       };
     }
     this.ctx.setActivePlayback(this.activeBridge);

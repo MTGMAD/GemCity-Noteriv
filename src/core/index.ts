@@ -7,5 +7,6 @@ export * from './settings-store';
 export * from './modal';
 export * from './notice';
 export * from './context-menu';
+export * from './audio-wake';
 export * from './module-manager';
 export * from './plugin-context';

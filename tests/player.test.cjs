@@ -571,6 +571,144 @@ async function runTests() {
     }
   });
 
+  await test('Cold-start Play wakes audio sink with independent pulse before audio.play(), warm resume is instant, and Pause cancels wake', async () => {
+    setupDom();
+    const events = [];
+    let wakeStarts = 0;
+
+    class MockAudioContext {
+      constructor() {
+        this.state = 'suspended';
+        this.sampleRate = 48000;
+        this.destination = { kind: 'destination' };
+      }
+      async resume() {
+        this.state = 'running';
+        events.push('ctx.resume');
+      }
+      createBuffer(_channels, length) {
+        const data = new Float32Array(length);
+        return { getChannelData: () => data };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          connect() {},
+          start() {
+            wakeStarts++;
+            events.push('wake.start');
+          },
+        };
+      }
+      async close() {
+        this.state = 'closed';
+      }
+    }
+
+    const origAudioContext = global.AudioContext;
+    global.AudioContext = MockAudioContext;
+    global.window.AudioContext = MockAudioContext;
+
+    try {
+      const { api, state } = createMockNoterivApi({
+        'GemCity/Audio/wake.mp3': buildTestTaggedMp3Base64(),
+      });
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const el = document.createElement('div');
+      document.body.append(el);
+      state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/wake.mp3', el, {
+        source: 'GemCity/Audio/wake.mp3',
+        language: 'gemplayer',
+        sourcePath: 'Note.md',
+      });
+      await flush();
+
+      const audio = document.querySelector('#gemcity-audio-sink audio');
+      let isPaused = true;
+      let playCalls = 0;
+      Object.defineProperty(audio, 'paused', { get: () => isPaused, configurable: true });
+      audio.play = () => {
+        playCalls++;
+        isPaused = false;
+        events.push('audio.play');
+        audio.dispatchEvent(new Event('play'));
+        return Promise.resolve();
+      };
+      audio.pause = () => {
+        isPaused = true;
+        audio.dispatchEvent(new Event('pause'));
+      };
+
+      const playBtn = el.querySelector('.gc-player-play-btn');
+
+      // 1. Cold start: button switches to Pause immediately, wake pulse fires first, audio.play() waits
+      playBtn.click();
+      assert.equal(playBtn.textContent, '⏸', 'Button should show Pause immediately while waking sink');
+      assert.equal(playCalls, 0, 'audio.play() must wait for wake pulse on cold start');
+
+      await new Promise((r) => setTimeout(r, 390));
+      assert.equal(wakeStarts, 1, 'Independent AudioContext wake pulse should fire once');
+      assert.equal(playCalls, 1, 'audio.play() must run once wake pulse completes');
+      assert.deepEqual(events, ['ctx.resume', 'wake.start', 'audio.play']);
+
+      // 2. Warm restart: Pause then Play immediately -> 0ms delay, no second wake pulse
+      playBtn.click();
+      assert.equal(isPaused, true);
+      playBtn.click();
+      assert.equal(playCalls, 2, 'Warm restart must invoke audio.play() synchronously without waiting');
+      assert.equal(wakeStarts, 1, 'Warm restart must not emit a redundant wake pulse');
+
+      await plugin.onUnload();
+
+      // 3. Pause clicked during cold-start wake must cancel pending audio.play()
+      const plugin2 = loadBuiltPlugin();
+      await plugin2.onLoad(api);
+      const el2 = document.createElement('div');
+      document.body.append(el2);
+      state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/wake.mp3', el2, {
+        source: 'GemCity/Audio/wake.mp3',
+        language: 'gemplayer',
+        sourcePath: 'Note.md',
+      });
+      await flush();
+
+      const audio2 = document.querySelector('#gemcity-audio-sink audio');
+      let playCalls2 = 0;
+      let paused2 = true;
+      Object.defineProperty(audio2, 'paused', { get: () => paused2, configurable: true });
+      audio2.play = () => {
+        playCalls2++;
+        paused2 = false;
+        return Promise.resolve();
+      };
+      audio2.pause = () => {
+        paused2 = true;
+      };
+
+      const playBtn2 = el2.querySelector('.gc-player-play-btn');
+      playBtn2.click();
+      assert.equal(playBtn2.textContent, '⏸');
+      // Immediately cancel before wake finishes
+      playBtn2.click();
+      assert.equal(playBtn2.textContent, '▶', 'Cancelling during wake must restore Play icon');
+
+      await new Promise((r) => setTimeout(r, 390));
+      assert.equal(playCalls2, 0, 'Cancelled wake must never start audio.play()');
+
+      await plugin2.onUnload();
+    } finally {
+      if (origAudioContext === undefined) {
+        delete global.AudioContext;
+        delete global.window.AudioContext;
+      } else {
+        global.AudioContext = origAudioContext;
+        global.window.AudioContext = origAudioContext;
+      }
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

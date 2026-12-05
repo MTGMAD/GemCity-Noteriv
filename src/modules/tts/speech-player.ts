@@ -1,4 +1,10 @@
-import { getErrorMessage, type PluginContext } from '../../core';
+import {
+  getErrorMessage,
+  markAudioActive,
+  needsAudioWake,
+  wakeAudioOutput,
+  type PluginContext,
+} from '../../core';
 import type { ActivePlayback, GemsTimingData, SpeechUse } from '../../types';
 import { getDuration, joinAudio } from './audio-format';
 import { toMp3 } from './mp3';
@@ -235,7 +241,13 @@ export class SpeechPlayer {
     finish();
   }
 
-  private playAudioBuffer(source: SpeechAudio): Promise<void> {
+  private async playAudioBuffer(source: SpeechAudio): Promise<void> {
+    const startSession = this.session;
+    if (needsAudioWake()) {
+      await wakeAudioOutput();
+      if (this.session !== startSession || !this.active) return;
+    }
+
     return new Promise((resolve, reject) => {
       const copy = new Uint8Array(source.data.byteLength);
       copy.set(new Uint8Array(source.data));
@@ -249,6 +261,7 @@ export class SpeechPlayer {
       audio.playbackRate = this.rate;
 
       const end = (error?: Error) => {
+        markAudioActive();
         audio.onended = null;
         audio.onerror = null;
         try {
@@ -270,6 +283,7 @@ export class SpeechPlayer {
       this.endCurrent = end;
 
       if (!this.paused) {
+        markAudioActive();
         const p = audio.play();
         if (p && typeof p.catch === 'function') {
           p.catch((err: unknown) => {

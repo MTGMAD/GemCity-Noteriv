@@ -7,6 +7,7 @@ import {
   StyleManager,
   VaultAdapter,
   clearToasts,
+  disposeAudioWake,
   getErrorMessage,
 } from './core';
 import { GemAiModule } from './modules/ai';
@@ -143,6 +144,7 @@ export async function onUnload(): Promise<void> {
   current.ctx.api.ui.removeStatusBarItem(STATUS_BAR_ID);
   current.ctx.events.clear();
   clearToasts();
+  disposeAudioWake();
   current.styles.remove();
 
   console.debug('GemCity for Noteriv unloaded.');
