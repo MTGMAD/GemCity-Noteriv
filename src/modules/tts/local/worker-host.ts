@@ -15,16 +15,21 @@ interface PendingRequest {
   reject: (reason: Error) => void;
 }
 
+const WORKER_INIT_TIMEOUT_MS = 12_000;
+
 /**
- * Self-contained classic Web Worker script that executes eSpeak-NG WASM phonemization and
- * ONNX Runtime Web WASM inference completely off Noteriv's main UI thread so long audiobook
- * exports never freeze or hang the app.
+ * Self-contained classic Web Worker script that runs eSpeak-NG WASM phonemization (reusing
+ * one persistent WASM instance per worker — ~2ms/chunk) and ONNX Runtime Web WASM inference
+ * completely off Noteriv's main UI thread. Multiple instances can run in parallel across CPU cores.
  */
 const WORKER_SCRIPT = `'use strict';
 let ort = null;
 let phonemizerFactory = null;
 let phonemizerWasm = null;
 let phonemizerData = null;
+let phonemizerInst = null;
+let onPhonPrint = null;
+let onPhonErr = null;
 let activeSessionId = null;
 let activeSession = null;
 const blobUrls = [];
@@ -44,50 +49,61 @@ async function releaseActiveSession() {
   activeSessionId = null;
 }
 
-function runPhonemizerBatchOnce(texts, lang) {
-  const input = JSON.stringify(texts.map((t) => ({ text: String(t).trim() })));
-  return new Promise((resolve, reject) => {
-    const lines = [];
-    let stderrText = '';
-    phonemizerFactory({
-      print: (line) => {
-        const trimmed = String(line).trim();
-        if (trimmed.startsWith('{')) lines.push(trimmed);
-      },
-      printErr: (line) => {
-        stderrText += String(line) + '\\n';
-      },
-      wasmBinary: new Uint8Array(phonemizerWasm.slice(0)),
-      getPreloadedPackage: () => phonemizerData.slice(0),
-      locateFile: (file) => file,
-    })
-      .then((mod) => {
-        try {
-          mod.callMain(['-l', lang, '--input', input, '--espeak_data', '/espeak-ng-data']);
-        } catch (err) {
-          reject(new Error(stderrText.trim() || getErrMsg(err)));
-          return;
-        }
-        if (lines.length === 0) {
-          reject(new Error(stderrText.trim() || 'Phonemizer produced no output.'));
-          return;
-        }
-        const results = [];
-        for (const line of lines) {
-          const parsed = JSON.parse(line);
-          results.push({
-            phonemes: Array.isArray(parsed.phonemes)
-              ? parsed.phonemes.filter((p) => typeof p === 'string')
-              : [],
-            phonemeIds: Array.isArray(parsed.phoneme_ids)
-              ? parsed.phoneme_ids.filter((n) => typeof n === 'number')
-              : [],
-          });
-        }
-        resolve(results);
-      })
-      .catch((err) => reject(new Error(getErrMsg(err))));
+async function getPhonemizerInstance() {
+  if (phonemizerInst) return phonemizerInst;
+  phonemizerInst = await phonemizerFactory({
+    print: (line) => {
+      if (onPhonPrint) onPhonPrint(line);
+    },
+    printErr: (line) => {
+      if (onPhonErr) onPhonErr(line);
+    },
+    wasmBinary: new Uint8Array(phonemizerWasm.slice(0)),
+    getPreloadedPackage: () => phonemizerData.slice(0),
+    locateFile: (file) => file,
   });
+  return phonemizerInst;
+}
+
+async function runPhonemizerBatchOnce(texts, lang) {
+  const input = JSON.stringify(texts.map((t) => ({ text: String(t).trim() })));
+  const mod = await getPhonemizerInstance();
+  const lines = [];
+  let stderrText = '';
+  onPhonPrint = (line) => {
+    const trimmed = String(line).trim();
+    if (trimmed.startsWith('{')) lines.push(trimmed);
+  };
+  onPhonErr = (line) => {
+    stderrText += String(line) + '\\n';
+  };
+  try {
+    mod.callMain(['-l', lang, '--input', input, '--espeak_data', '/espeak-ng-data']);
+  } catch (err) {
+    // Reset instance in case Emscripten aborted internal state
+    phonemizerInst = null;
+    throw new Error(stderrText.trim() || getErrMsg(err));
+  } finally {
+    onPhonPrint = null;
+    onPhonErr = null;
+  }
+
+  if (lines.length === 0) {
+    throw new Error(stderrText.trim() || 'Phonemizer produced no output.');
+  }
+  const results = [];
+  for (const line of lines) {
+    const parsed = JSON.parse(line);
+    results.push({
+      phonemes: Array.isArray(parsed.phonemes)
+        ? parsed.phonemes.filter((p) => typeof p === 'string')
+        : [],
+      phonemeIds: Array.isArray(parsed.phoneme_ids)
+        ? parsed.phoneme_ids.filter((n) => typeof n === 'number')
+        : [],
+    });
+  }
+  return results;
 }
 
 async function handleInit(payload) {
@@ -111,7 +127,9 @@ async function handleInit(payload) {
     throw new Error('Could not initialize ONNX Runtime Web in worker.');
   }
 
-  ortCandidate.env.wasm.numThreads = 1;
+  const canThread = typeof SharedArrayBuffer !== 'undefined' && Boolean(self.crossOriginIsolated);
+  const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+  ortCandidate.env.wasm.numThreads = canThread ? Math.min(4, Math.max(1, Math.floor(hw / 2))) : 1;
   ortCandidate.env.wasm.proxy = false;
   ortCandidate.env.wasm.wasmPaths = { mjs: mjsUrl, wasm: wasmUrl };
   ort = ortCandidate;
@@ -141,7 +159,6 @@ async function handlePhonemizeBatch(payload) {
       if (batch.length === texts.length) {
         return batch;
       }
-      // If a batch returned a different count (e.g. an empty segment), fall back per item on the working lang
       const perItem = [];
       for (const item of texts) {
         if (!String(item).trim()) {
@@ -166,6 +183,7 @@ async function handleLoadSession(payload) {
   await releaseActiveSession();
   activeSession = await ort.InferenceSession.create(new Uint8Array(payload.modelBuf), {
     executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
   });
   activeSessionId = payload.sessionId;
   return { ok: true };
@@ -253,9 +271,9 @@ self.onmessage = async (event) => {
 `;
 
 /**
- * Manages a dedicated Web Worker for local WASM TTS inference.
- * Automatically disables itself and lets callers fall back to main-thread execution if
- * Workers or blob dynamic imports are unsupported in the current WebView.
+ * Manages a single dedicated Web Worker for local WASM TTS inference.
+ * Multiple `LocalTtsWorkerHost` instances can be pooled by `LocalWasmRuntime` for true
+ * multi-core parallelism during multi-chunk audiobook exports.
  */
 export class LocalTtsWorkerHost {
   private worker: Worker | null = null;
@@ -266,14 +284,17 @@ export class LocalTtsWorkerHost {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
 
-  isAvailable(): boolean {
+  static isEnvironmentSupported(): boolean {
     return (
-      !this.disabled &&
       typeof Worker !== 'undefined' &&
       typeof Blob !== 'undefined' &&
       typeof URL !== 'undefined' &&
       typeof URL.createObjectURL === 'function'
     );
+  }
+
+  isAvailable(): boolean {
+    return !this.disabled && LocalTtsWorkerHost.isEnvironmentSupported();
   }
 
   async ensureInitialized(loadAssets: () => Promise<WorkerRuntimeAssets>): Promise<boolean> {
@@ -325,11 +346,10 @@ export class LocalTtsWorkerHost {
       this.failAndDisable(event.message || 'Local TTS worker crashed.');
     };
 
-    // Pass copies so main-thread fallback remains intact if the worker fails later.
     const ortWasmCopy = assets.ortWasm.slice(0);
     const phonWasmCopy = assets.phonemizerWasm.slice(0);
     const phonDataCopy = assets.phonemizerData.slice(0);
-    await this.call(
+    await this.callWithTimeout(
       'init',
       {
         ortJs: assets.ortJs,
@@ -339,6 +359,7 @@ export class LocalTtsWorkerHost {
         phonemizerWasm: phonWasmCopy,
         phonemizerData: phonDataCopy,
       },
+      WORKER_INIT_TIMEOUT_MS,
       [ortWasmCopy, phonWasmCopy, phonDataCopy]
     );
   }
@@ -444,6 +465,27 @@ export class LocalTtsWorkerHost {
       req.reject(new Error(reason));
     }
     this.pending.clear();
+  }
+
+  private callWithTimeout(
+    type: string,
+    payload: unknown,
+    timeoutMs: number,
+    transfer?: Transferable[]
+  ): Promise<unknown> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      const setFn = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+      timer = setFn(() => {
+        reject(new Error(`Local TTS worker timed out during ${type}.`));
+      }, timeoutMs);
+    });
+    return Promise.race([this.call(type, payload, transfer), timeoutPromise]).finally(() => {
+      if (timer !== null) {
+        const clearFn = typeof window !== 'undefined' ? window.clearTimeout : clearTimeout;
+        clearFn(timer);
+      }
+    });
   }
 
   private call(type: string, payload: unknown, transfer?: Transferable[]): Promise<unknown> {

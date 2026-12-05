@@ -99,6 +99,104 @@ function cleanAuthorValue(raw: string): string[] {
     .filter(Boolean);
 }
 
+function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return `~${Math.max(1, Math.round(seconds))}s left`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `~${mins}m ${secs}s left` : `~${mins}m left`;
+}
+
+interface ExportProgressUi {
+  setStart: (info: {
+    providerLabel: string;
+    modelLabel: string;
+    totalChunks: number;
+    concurrency: number;
+    isLocalCpu: boolean;
+  }) => void;
+  setProgress: (completed: number, total: number, stage?: string) => void;
+  destroy: () => void;
+}
+
+function createExportProgressUi(onCancel: () => void): ExportProgressUi {
+  if (typeof document === 'undefined' || !document.body) {
+    return { setStart: () => undefined, setProgress: () => undefined, destroy: () => undefined };
+  }
+
+  const card = document.createElement('div');
+  card.className = 'gc-export-progress';
+  card.setAttribute('role', 'status');
+
+  const header = document.createElement('div');
+  header.className = 'gc-export-progress-header';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'gc-export-progress-title';
+  titleEl.textContent = 'Exporting audio…';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'gc-btn gc-export-cancel-btn';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.addEventListener('click', () => {
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Cancelling…';
+    onCancel();
+  });
+
+  header.append(titleEl, cancelBtn);
+
+  const barTrack = document.createElement('div');
+  barTrack.className = 'gc-export-progress-track';
+  const barFill = document.createElement('div');
+  barFill.className = 'gc-export-progress-fill';
+  barFill.style.width = '4%';
+  barTrack.append(barFill);
+
+  const detailEl = document.createElement('div');
+  detailEl.className = 'gc-export-progress-detail';
+  detailEl.textContent = 'Preparing audio…';
+
+  const tipEl = document.createElement('div');
+  tipEl.className = 'gc-export-progress-tip is-hidden';
+
+  card.append(header, barTrack, detailEl, tipEl);
+  document.body.append(card);
+
+  const startedAt = Date.now();
+
+  return {
+    setStart: (info) => {
+      titleEl.textContent = `Exporting · ${info.providerLabel} · ${info.modelLabel}`;
+      const workersText = info.isLocalCpu && info.concurrency > 1 ? ` (${info.concurrency} CPU workers)` : '';
+      detailEl.textContent = `Chunk 0 / ${info.totalChunks} (0%)${workersText}`;
+      if (info.isLocalCpu && info.totalChunks > 4) {
+        tipEl.classList.remove('is-hidden');
+        tipEl.textContent =
+          'Local CPU WASM takes longer on long notes. For instant exports, set Audio exports to Piper TTS, Local Server, or OpenRouter in Settings → Speech.';
+      }
+    },
+    setProgress: (completed, total, stage) => {
+      const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+      barFill.style.width = `${Math.max(4, pct)}%`;
+      if (stage) {
+        detailEl.textContent = stage;
+        return;
+      }
+      const elapsedSec = (Date.now() - startedAt) / 1000;
+      const eta =
+        completed > 0 && completed < total
+          ? formatEta((elapsedSec / completed) * (total - completed))
+          : '';
+      detailEl.textContent = `Chunk ${completed} / ${total} (${pct}%)${eta ? ` · ${eta}` : ''}`;
+    },
+    destroy: () => {
+      card.remove();
+    },
+  };
+}
+
 /**
  * Exports spoken text to a fully tagged ID3v2.3 MP3 + companion `.gems.json` transcript
  * in `audioSaveFolder` (`GemCity/Audio`), and embeds `![[...]]` into the active note.
@@ -145,17 +243,20 @@ export async function exportSelectionToAudio(
     }
   }
 
-  ctx.notify('GemTTS: Exporting audio…', 3000);
+  const abort = new AbortController();
+  const progressUi = createExportProgressUi(() => abort.abort());
 
   try {
-    let lastNotifiedPct = -1;
-    const { audio, timings } = await player.export(cleanText, (completed, total) => {
-      const pct = Math.round((completed / total) * 100);
-      if (completed === total || total <= 10 || pct - lastNotifiedPct >= 10) {
-        lastNotifiedPct = pct;
-        ctx.notify(`GemTTS: Exporting audio ${completed}/${total} (${pct}%)…`, 2500);
+    const { audio, timings } = await player.export(
+      cleanText,
+      (completed, total, stage) => {
+        progressUi.setProgress(completed, total, stage);
+      },
+      {
+        signal: abort.signal,
+        onStart: (info) => progressUi.setStart(info),
       }
-    });
+    );
 
     if (options.chatModel) {
       timings.chatModel = options.chatModel;
@@ -193,8 +294,14 @@ export async function exportSelectionToAudio(
         ctx.api.editor.setContent(latest.replace(`\n${placeholder}\n`, '').replace(placeholder, ''));
       }
     }
+    if (abort.signal.aborted) {
+      ctx.notify('GemTTS: Export cancelled.', 3000);
+      return null;
+    }
     console.error('GemTTS export failed:', error);
     ctx.notify(`GemTTS export failed: ${getErrorMessage(error)}`, 6000);
     return null;
+  } finally {
+    progressUi.destroy();
   }
 }

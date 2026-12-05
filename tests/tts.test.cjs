@@ -835,6 +835,65 @@ async function runTests() {
     }
   });
 
+  await test('Export shows floating progress card with working Cancel button that aborts cleanly and removes placeholder', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+
+    let fetchAborted = false;
+    global.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => {
+            fetchAborted = true;
+            reject(new Error('Aborted'));
+          });
+        }
+      });
+
+    try {
+      const saved = JSON.stringify({
+        openAiApiKey: 'sk-test-key',
+        speechProvider: 'openai',
+        ttsVoice: 'alloy',
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': saved,
+      });
+      api.editor.setContent('# Chapter\n\nSome text to export here.');
+      state.setSelection('Some text to export here.');
+
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const exportPromise = state.commands.get('tts-export-audio').callback();
+      await flush();
+
+      const progressCard = document.querySelector('.gc-export-progress');
+      assert.ok(progressCard, 'Floating export progress card should appear immediately');
+      assert.ok(progressCard.textContent.includes('Exporting'), 'Card should display export status');
+      assert.ok(api.editor.getContent().includes('Exporting audio'), 'Note should contain placeholder while exporting');
+
+      const cancelBtn = progressCard.querySelector('.gc-export-cancel-btn');
+      assert.ok(cancelBtn, 'Cancel button should be present');
+      cancelBtn.click();
+
+      await exportPromise;
+      await flush();
+
+      assert.equal(fetchAborted, true, 'Cancel button must abort in-flight synthesis');
+      assert.equal(document.querySelector('.gc-export-progress'), null, 'Progress card must be removed on cancel');
+      assert.equal(
+        api.editor.getContent().includes('Exporting audio'),
+        false,
+        'Placeholder must be cleanly removed from note on cancel'
+      );
+
+      await plugin.onUnload();
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

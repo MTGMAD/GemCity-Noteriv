@@ -31,6 +31,9 @@ export interface SpeechProvider {
   getVoice(): string;
   setVoice(id: string): Promise<void>;
   synthesize(request: SpeechRequest): Promise<SpeechAudio>;
+  getRecommendedExportConcurrency?(): number;
+  finishExport?(): void;
+  abortWorkers?(): void;
   unload?(): void;
 }
 

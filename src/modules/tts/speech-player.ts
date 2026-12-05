@@ -482,7 +482,17 @@ export class SpeechPlayer {
 
   async export(
     text: string,
-    onProgress: (completed: number, total: number) => void
+    onProgress: (completed: number, total: number, stage?: string) => void,
+    options?: {
+      signal?: AbortSignal;
+      onStart?: (info: {
+        providerLabel: string;
+        modelLabel: string;
+        totalChunks: number;
+        concurrency: number;
+        isLocalCpu: boolean;
+      }) => void;
+    }
   ): Promise<{ audio: SpeechAudio; timings: GemsTimingData }> {
     const speaker = this.getSpeaker('files');
     const { provider } = speaker;
@@ -490,7 +500,7 @@ export class SpeechPlayer {
     if (problem) throw new Error(problem);
     if (provider.isBrowserNative) {
       throw new Error(
-        'System Speech cannot export MP3 files. Select OpenRouter, OpenAI, or Local TTS Server under Settings → GemCity → GemTTS → Audio exports.'
+        'System Speech cannot export MP3 files. Select OpenRouter, OpenAI, or Local TTS Server under Settings → GemCity → Speech → Audio exports.'
       );
     }
 
@@ -507,14 +517,37 @@ export class SpeechPlayer {
 
     const parts = new Array<SpeechAudio>(chunks.length);
     const abort = new AbortController();
+    const externalSignal = options?.signal;
+    const onExternalAbort = () => {
+      abort.abort();
+      provider.abortWorkers?.();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw new Error('Export cancelled.');
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     let next = 0;
     let completed = 0;
-    const concurrency = isLocalInApp ? 1 : EXPORT_CONCURRENCY;
+    const desiredConcurrency = provider.getRecommendedExportConcurrency?.() ?? EXPORT_CONCURRENCY;
+    const concurrency = Math.max(1, Math.min(desiredConcurrency, chunks.length));
+
+    options?.onStart?.({
+      providerLabel: provider.label,
+      modelLabel: provider.getModelLabel(),
+      totalChunks: chunks.length,
+      concurrency,
+      isLocalCpu: isLocalInApp,
+    });
 
     const worker = async () => {
       while (next < chunks.length) {
+        if (abort.signal.aborted) throw new Error('Export cancelled.');
         const i = next++;
         parts[i] = await this.getAudio(speaker, chunks[i], abort.signal, speed);
+        if (abort.signal.aborted) throw new Error('Export cancelled.');
         onProgress(++completed, chunks.length);
         // Yield briefly after each chunk so Noteriv paints progress and handles input smoothly
         await new Promise<void>((resolve) => {
@@ -525,13 +558,23 @@ export class SpeechPlayer {
     };
 
     try {
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, chunks.length) }, worker)
-      );
+      await Promise.all(Array.from({ length: concurrency }, worker));
     } catch (error: unknown) {
       abort.abort();
+      if (externalSignal?.aborted) {
+        throw new Error('Export cancelled.');
+      }
       throw error;
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      provider.finishExport?.();
     }
+
+    if (externalSignal?.aborted) {
+      throw new Error('Export cancelled.');
+    }
+
+    onProgress(chunks.length, chunks.length, 'Encoding MP3…');
 
     let audioCtx: AudioContext | null = null;
     const getCtx = () => {

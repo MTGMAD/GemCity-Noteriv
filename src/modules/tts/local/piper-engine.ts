@@ -274,39 +274,114 @@ export class PiperLocalEngine {
     await this.store.deleteKey(PiperLocalEngine.configKey(voiceKey));
   }
 
-  synthesize(
+  async synthesize(
     text: string,
     voiceSpec: string,
     speed: number,
     signal?: AbortSignal
   ): Promise<SpeechAudio> {
-    const job = this.queue.then(() => {
-      if (signal?.aborted) throw new Error('Cancelled');
-      return this.runSynthesize(text, voiceSpec, speed, signal);
-    });
-    this.queue = job.catch(() => undefined);
-    return job;
-  }
+    if (signal?.aborted) throw new Error('Cancelled');
 
-  private async runSynthesize(
-    text: string,
-    voiceSpec: string,
-    speed: number,
-    signal?: AbortSignal
-  ): Promise<SpeechAudio> {
     const parsed = splitPiperVoiceSpec(voiceSpec);
     const voiceKey = this.isVoiceInstalled(parsed.key)
       ? parsed.key
       : this.getInstalledVoiceKeys()[0];
     if (!voiceKey) {
       throw new Error(
-        'No Piper voice is installed yet. Open Settings → GemCity → GemTTS → Manage & Install Voices.'
+        'No Piper voice is installed yet. Open Settings → GemCity → Speech → Manage & install voices.'
       );
     }
 
     const config = await this.loadConfig(voiceKey);
     if (signal?.aborted) throw new Error('Cancelled');
 
+    const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
+    const effectiveLengthScale = config.inference.length_scale / clampedSpeed;
+
+    const hasSpeakers =
+      (config.num_speakers ?? 1) > 1 ||
+      (config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0);
+    const speakerId = hasSpeakers
+      ? parsed.speaker && config.speaker_id_map && parsed.speaker in config.speaker_id_map
+        ? config.speaker_id_map[parsed.speaker]
+        : 0
+      : null;
+
+    const sessionId = `piper:${voiceKey}`;
+    const maxWorkers = this.runtime.getRecommendedExportConcurrency();
+
+    // 1. Preferred path: run phonemization + ONNX inference in parallel across the Web Worker pool
+    const workerRes = await this.runtime.withWorker<SpeechAudio>(
+      maxWorkers,
+      async (worker) => {
+        const batch = await this.runtime.phonemizeBatch([text], config.espeak.voice, worker);
+        if (signal?.aborted) throw new Error('Cancelled');
+        const phonemized = batch[0] ?? { phonemes: [], phonemeIds: [] };
+
+        const ids = mapPhonemesToPiperIds(
+          phonemized.phonemes,
+          phonemized.phonemeIds,
+          config.phoneme_id_map
+        );
+        if (ids.length <= 2) {
+          return {
+            data: pcmToWav(new ArrayBuffer(9600), config.audio.sample_rate),
+            mimeType: 'audio/wav',
+          };
+        }
+
+        await worker.ensureSession(sessionId, async () => {
+          const modelBuf = await this.store.getBytes(PiperLocalEngine.onnxKey(voiceKey));
+          if (!modelBuf) throw new Error(`Piper voice "${voiceKey}" model not found in local storage.`);
+          return modelBuf;
+        });
+        if (signal?.aborted) throw new Error('Cancelled');
+
+        const waveform = await worker.runPiper(
+          sessionId,
+          ids,
+          config.inference.noise_scale,
+          effectiveLengthScale,
+          config.inference.noise_w,
+          speakerId
+        );
+        const pcm = float32ToInt16Pcm(waveform);
+        return {
+          data: pcmToWav(pcm, config.audio.sample_rate),
+          mimeType: 'audio/wav',
+        };
+      },
+      signal
+    );
+
+    if (workerRes.ok) {
+      return workerRes.value;
+    }
+
+    // 2. Main-thread fallback (serialized via queue + explicit UI yields)
+    const job = this.queue.then(() => {
+      if (signal?.aborted) throw new Error('Cancelled');
+      return this.runSynthesizeMainThread(
+        text,
+        voiceKey,
+        config,
+        effectiveLengthScale,
+        speakerId,
+        signal
+      );
+    });
+    this.queue = job.catch(() => undefined);
+    return job;
+  }
+
+  private async runSynthesizeMainThread(
+    text: string,
+    voiceKey: string,
+    config: PiperModelConfig,
+    effectiveLengthScale: number,
+    speakerId: number | null,
+    signal?: AbortSignal
+  ): Promise<SpeechAudio> {
     const phonemized = await this.runtime.phonemize(text, config.espeak.voice);
     if (signal?.aborted) throw new Error('Cancelled');
 
@@ -322,50 +397,6 @@ export class PiperLocalEngine {
       };
     }
 
-    const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
-    const effectiveLengthScale = config.inference.length_scale / clampedSpeed;
-
-    const hasSpeakers =
-      (config.num_speakers ?? 1) > 1 ||
-      (config.speaker_id_map && Object.keys(config.speaker_id_map).length > 0);
-    const speakerId = hasSpeakers
-      ? parsed.speaker && config.speaker_id_map && parsed.speaker in config.speaker_id_map
-        ? config.speaker_id_map[parsed.speaker]
-        : 0
-      : null;
-
-    const sessionId = `piper:${voiceKey}`;
-
-    // 1. Preferred path: run ONNX Runtime Web completely off the UI thread in the Web Worker
-    const worker = await this.runtime.getReadyWorker();
-    if (worker) {
-      try {
-        await worker.ensureSession(sessionId, async () => {
-          const modelBuf = await this.store.getBytes(PiperLocalEngine.onnxKey(voiceKey));
-          if (!modelBuf) throw new Error(`Piper voice "${voiceKey}" model not found in local storage.`);
-          return modelBuf;
-        });
-        if (signal?.aborted) throw new Error('Cancelled');
-        const waveform = await worker.runPiper(
-          sessionId,
-          ids,
-          config.inference.noise_scale,
-          effectiveLengthScale,
-          config.inference.noise_w,
-          speakerId
-        );
-        const pcm = float32ToInt16Pcm(waveform);
-        return {
-          data: pcmToWav(pcm, config.audio.sample_rate),
-          mimeType: 'audio/wav',
-        };
-      } catch (err: unknown) {
-        if (signal?.aborted) throw new Error('Cancelled');
-        this.runtime.disableWorker(err instanceof Error ? err.message : String(err));
-      }
-    }
-
-    // 2. Main-thread fallback with explicit UI yields so Noteriv never hangs
     await yieldToUi();
     const [ort, session] = await Promise.all([this.runtime.getOrt(), this.getSession(voiceKey)]);
     if (signal?.aborted) throw new Error('Cancelled');

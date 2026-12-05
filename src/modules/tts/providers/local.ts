@@ -280,6 +280,22 @@ export class LocalSpeech implements SpeechProvider {
     return this.ctx.settings.get().speechLocal.mode === 'browser';
   }
 
+  getRecommendedExportConcurrency(): number {
+    const mode = this.ctx.settings.get().speechLocal.mode;
+    if (mode === 'kokoro' || mode === 'piper') {
+      return this.runtime.getRecommendedExportConcurrency();
+    }
+    return 3;
+  }
+
+  finishExport(): void {
+    this.runtime.trimWorkerPool(1);
+  }
+
+  abortWorkers(): void {
+    this.runtime.abortAllWorkers();
+  }
+
   getSystemVoiceCount(): number {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return 0;
     try {

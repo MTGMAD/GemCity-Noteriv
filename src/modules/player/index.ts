@@ -659,7 +659,7 @@ export class GemAudioPlayerModule implements GemModule {
         if (
           targetEl &&
           targetEl.closest(
-            '.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink, .gc-notice-host'
+            '.gc-player, .gc-player-embed-host, .gc-player-overlay-layer, #gemcity-audio-sink, .gc-notice-host, .gc-export-progress'
           )
         ) {
           continue;
