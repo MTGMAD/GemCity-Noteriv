@@ -409,14 +409,22 @@ export class VaultAdapter {
 
       if (bridge?.renameUpdatingLinks && this.api.app.vaultPath) {
         try {
-          const ok = await bridge.renameUpdatingLinks(this.api.app.vaultPath, oldAbs, newAbs, []);
-          if (ok) return true;
+          const res: unknown = await bridge.renameUpdatingLinks(
+            this.api.app.vaultPath,
+            oldAbs,
+            newAbs,
+            []
+          );
+          const succeeded =
+            typeof res === 'boolean' ? res : isRecord(res) ? res.ok === true : false;
+          if (succeeded) return true;
         } catch {
           // Fall through to plain rename
         }
       }
       if (bridge?.rename) {
-        return bridge.rename(oldAbs, newAbs);
+        const plainOk = await bridge.rename(oldAbs, newAbs);
+        if (plainOk) return true;
       }
     }
 

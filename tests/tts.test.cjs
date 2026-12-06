@@ -894,6 +894,73 @@ async function runTests() {
     }
   });
 
+  await test('Piper English (All) filter hides non-English voices and switching Local TTS engine to Piper clears stale Kokoro voice', async () => {
+    setupDom();
+    const saved = JSON.stringify({
+      speechProvider: 'local',
+      speechLocal: { mode: 'kokoro', voice: 'af_heart', kokoroQuality: 'q8' },
+      speechUses: {
+        answers: { provider: '', voice: '' },
+        files: { provider: 'local', voice: 'af_heart' },
+      },
+    });
+    const { api, state } = createMockNoterivApi({
+      '.noteriv/plugins/gemcity/data.json': saved,
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const cleanup = state.settingsTabs.get('settings').render(container);
+    container.querySelector('.gc-tab[data-tab="tts"]').click();
+
+    // 1. Switch Local TTS engine dropdown from kokoro -> piper
+    const engineSelect = Array.from(container.querySelectorAll('select')).find((s) =>
+      Array.from(s.options).some((o) => o.value === 'piper')
+    );
+    assert.ok(engineSelect, 'Local TTS engine dropdown should exist');
+    engineSelect.value = 'piper';
+    engineSelect.dispatchEvent(new Event('change'));
+    await flush();
+
+    const persisted = JSON.parse(state.files.get('.noteriv/plugins/gemcity/data.json'));
+    assert.equal(persisted.speechLocal.mode, 'piper', 'Local engine mode must persist as piper');
+    assert.notEqual(persisted.speechLocal.voice, 'af_heart', 'Stale Kokoro voice must be cleared when switching to Piper');
+    assert.notEqual(
+      persisted.speechUses.files.voice,
+      'af_heart',
+      'Stale Kokoro Audio exports override voice must be cleared when switching to Piper'
+    );
+
+    // 2. Open Manage & install voices modal (opens directly on Piper tab) and filter to English (All)
+    Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent.includes('Manage & install voices'))
+      .click();
+    const modal = document.querySelector('.gc-modal');
+    assert.ok(modal, 'Local voices modal should open');
+
+    const langSelect = modal.querySelector('select[aria-label="Filter by language"]');
+    assert.ok(
+      Array.from(langSelect.options).some((o) => o.value === 'English (All)'),
+      'Piper language filter must include English (All)'
+    );
+    langSelect.value = 'English (All)';
+    langSelect.dispatchEvent(new Event('change'));
+
+    const rows = Array.from(modal.querySelectorAll('.gc-local-voice-row'));
+    assert.ok(rows.length > 10, `Expected >10 English Piper voices, got ${rows.length}`);
+    for (const row of rows) {
+      assert.ok(
+        row.textContent.includes('English'),
+        `Every filtered Piper row must be English (found: ${row.textContent})`
+      );
+    }
+
+    if (typeof cleanup === 'function') cleanup();
+    await plugin.onUnload();
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

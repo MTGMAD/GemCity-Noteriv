@@ -16,12 +16,23 @@ const SAMPLE_SENTENCE = 'Hello! This is how my voice sounds running locally on y
 
 export function openLocalVoicesModal(
   ctx: PluginContext,
-  tts: GemTtsModule,
+  _tts: GemTtsModule,
   local: LocalSpeech,
   initialTab: LocalModalTab,
   onClosed?: () => void
 ): void {
-  const modal = new Modal({ title: 'Manage & install local TTS voices', width: 680 });
+  let closed = false;
+  let cleanupOnClose: (() => void) | null = null;
+  const modal = new Modal({
+    title: 'Manage & install local TTS voices',
+    width: 680,
+    onClose: () => {
+      if (closed) return;
+      closed = true;
+      cleanupOnClose?.();
+      onClosed?.();
+    },
+  });
 
   let activeTab: LocalModalTab = initialTab;
   let searchQuery = '';
@@ -88,29 +99,81 @@ export function openLocalVoicesModal(
     footerUsage.textContent = `Local storage: ${formatBytes(totalBytes)} · Kokoro: ${kokoroCount} voice(s) · Piper: ${piperCount} voice(s)`;
   };
 
-  const runPreview = async (mode: 'kokoro' | 'piper', voiceId: string) => {
+  let activePreviewAudio: HTMLAudioElement | null = null;
+  let activePreviewUrl: string | null = null;
+  let previewAbort: AbortController | null = null;
+
+  const stopPreviewAudio = () => {
+    previewAbort?.abort();
+    previewAbort = null;
+    if (activePreviewAudio) {
+      try {
+        activePreviewAudio.pause();
+      } catch {
+        // Ignore pause errors
+      }
+      activePreviewAudio = null;
+    }
+    if (activePreviewUrl) {
+      try {
+        URL.revokeObjectURL(activePreviewUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+      activePreviewUrl = null;
+    }
+  };
+
+  const runPreview = async (mode: 'kokoro' | 'piper', voiceId: string, btn: HTMLButtonElement) => {
+    stopPreviewAudio();
     previewingId = voiceId;
-    render();
+    btn.disabled = true;
+    btn.textContent = '…';
+    const abort = new AbortController();
+    previewAbort = abort;
     try {
-      await ctx.settings.update((s) => {
-        s.speechProvider = 'local';
-        s.speechLocal.mode = mode;
-        s.speechLocal.voice = voiceId;
+      const audio = await local.previewVoice(mode, voiceId, SAMPLE_SENTENCE, abort.signal);
+      if (abort.signal.aborted) return;
+      const blob = new Blob([audio.data], { type: audio.mimeType });
+      const url = URL.createObjectURL(blob);
+      activePreviewUrl = url;
+      const el = new Audio(url);
+      activePreviewAudio = el;
+      await new Promise<void>((resolve) => {
+        el.onended = () => resolve();
+        el.onerror = () => resolve();
+        const p = el.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => resolve());
+        }
       });
-      await tts.readText(SAMPLE_SENTENCE, 'notes', `Preview: ${voiceId}`);
     } catch (error: unknown) {
-      ctx.notify(`Preview failed: ${getErrorMessage(error)}`, 5000);
+      if (!abort.signal.aborted) {
+        ctx.notify(`Preview failed: ${getErrorMessage(error)}`, 5000);
+      }
     } finally {
-      previewingId = null;
-      render();
+      if (previewingId === voiceId) {
+        previewingId = null;
+      }
+      if (btn.isConnected) {
+        btn.disabled = local.getInstallJob() !== null;
+        btn.textContent = '▶ Preview';
+      }
     }
   };
 
   const renderTabs = () => {
     tabBar.replaceChildren();
+    const activeMode = ctx.settings.get().speechLocal.mode;
     const tabs: Array<{ id: LocalModalTab; label: string }> = [
-      { id: 'kokoro', label: `Kokoro-82M (${KOKORO_VOICES.length} voices)` },
-      { id: 'piper', label: `Piper TTS (${local.piper.getCatalog().length} voices)` },
+      {
+        id: 'kokoro',
+        label: `Kokoro-82M (${KOKORO_VOICES.length})${activeMode === 'kokoro' ? ' ✓' : ''}`,
+      },
+      {
+        id: 'piper',
+        label: `Piper TTS (${local.piper.getCatalog().length})${activeMode === 'piper' ? ' ✓' : ''}`,
+      },
     ];
     for (const t of tabs) {
       const btn = document.createElement('button');
@@ -198,12 +261,29 @@ export function openLocalVoicesModal(
       })
     );
 
+    if (settings.speechLocal.mode !== 'kokoro' && local.kokoro.getInstalledVoices().length > 0) {
+      const useKokoroBtn = document.createElement('button');
+      useKokoroBtn.type = 'button';
+      useKokoroBtn.className = 'gc-btn gc-btn-primary';
+      useKokoroBtn.textContent = 'Use Kokoro-82M';
+      useKokoroBtn.addEventListener(
+        'click',
+        asyncHandler(async () => {
+          await local.switchMode('kokoro');
+          ctx.notify('Switched Local TTS engine to Kokoro-82M.', 2500);
+          render();
+        })
+      );
+      engineControls.append(useKokoroBtn);
+    }
+
     engineControls.append(qualSelect, modelBtn);
     engineCard.append(engineInfo, engineControls);
     host.append(engineCard);
 
     // Filter + Bulk Action toolbar
-    const languages = Array.from(new Set(KOKORO_VOICES.map((v) => v.language)));
+    const rawLanguages = Array.from(new Set(KOKORO_VOICES.map((v) => v.language)));
+    const languages = ['English (All)', ...rawLanguages];
     const filterBar = buildFilterBar({
       searchQuery,
       onSearch: (q) => {
@@ -241,9 +321,6 @@ export function openLocalVoicesModal(
       asyncHandler(async () => {
         try {
           await local.installKokoroVoices(englishIds, quality);
-          await ctx.settings.update((s) => {
-            s.speechLocal.mode = 'kokoro';
-          });
           ctx.notify(`Installed all ${englishIds.length} English Kokoro voices!`, 4000);
         } catch (error: unknown) {
           ctx.notify(`Install failed: ${getErrorMessage(error)}`, 5500);
@@ -262,9 +339,6 @@ export function openLocalVoicesModal(
       asyncHandler(async () => {
         try {
           await local.installKokoroVoices(allIds, quality);
-          await ctx.settings.update((s) => {
-            s.speechLocal.mode = 'kokoro';
-          });
           ctx.notify(`Installed all ${allIds.length} Kokoro voices!`, 4000);
         } catch (error: unknown) {
           ctx.notify(`Install failed: ${getErrorMessage(error)}`, 5500);
@@ -298,7 +372,11 @@ export function openLocalVoicesModal(
       listEl.replaceChildren();
       const q = searchQuery.trim().toLowerCase();
       const filtered: KokoroVoiceInfo[] = KOKORO_VOICES.filter((v) => {
-        if (languageFilter !== 'all' && v.language !== languageFilter) return false;
+        if (languageFilter === 'English (All)') {
+          if (!v.language.startsWith('English')) return false;
+        } else if (languageFilter !== 'all' && v.language !== languageFilter) {
+          return false;
+        }
         if (installedOnly && !local.kokoro.isVoiceInstalled(v.id)) return false;
         if (
           q &&
@@ -353,7 +431,7 @@ export function openLocalVoicesModal(
           prevBtn.textContent = previewingId === voice.id ? '…' : '▶ Preview';
           prevBtn.addEventListener(
             'click',
-            asyncHandler(() => runPreview('kokoro', voice.id))
+            asyncHandler(() => runPreview('kokoro', voice.id, prevBtn))
           );
           actions.append(prevBtn);
         }
@@ -372,9 +450,6 @@ export function openLocalVoicesModal(
             } else {
               try {
                 await local.installKokoroVoices([voice.id], quality);
-                await ctx.settings.update((s) => {
-                  s.speechLocal.mode = 'kokoro';
-                });
                 ctx.notify(`Installed Kokoro voice ${voice.name}.`, 3000);
               } catch (error: unknown) {
                 ctx.notify(`Install failed: ${getErrorMessage(error)}`, 5500);
@@ -395,9 +470,10 @@ export function openLocalVoicesModal(
 
   const renderPiperTab = (host: HTMLElement) => {
     const busy = local.getInstallJob() !== null;
+    const settings = ctx.settings.get();
     const catalog = local.piper.getCatalog();
 
-    // Header bar with live HuggingFace catalog refresh
+    // Header bar with live HuggingFace catalog refresh + explicit Use Piper button
     const engineCard = document.createElement('div');
     engineCard.className = 'gc-local-engine-card';
 
@@ -411,6 +487,25 @@ export function openLocalVoicesModal(
     engineDesc.textContent =
       'Fast CPU neural voices across 35+ languages. Each voice downloads once (~15–65 MB) and runs 100% offline. Multi-speaker models unlock all speakers.';
     engineInfo.append(engineTitle, engineDesc);
+
+    const piperControls = document.createElement('div');
+    piperControls.className = 'gc-local-btn-group';
+
+    if (settings.speechLocal.mode !== 'piper' && local.piper.getInstalledVoiceKeys().length > 0) {
+      const usePiperBtn = document.createElement('button');
+      usePiperBtn.type = 'button';
+      usePiperBtn.className = 'gc-btn gc-btn-primary';
+      usePiperBtn.textContent = 'Use Piper TTS';
+      usePiperBtn.addEventListener(
+        'click',
+        asyncHandler(async () => {
+          await local.switchMode('piper');
+          ctx.notify('Switched Local TTS engine to Piper TTS.', 2500);
+          render();
+        })
+      );
+      piperControls.append(usePiperBtn);
+    }
 
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
@@ -433,13 +528,15 @@ export function openLocalVoicesModal(
         }
       })
     );
-    engineCard.append(engineInfo, refreshBtn);
+    piperControls.append(refreshBtn);
+    engineCard.append(engineInfo, piperControls);
     host.append(engineCard);
 
-    // Filter bar with language + quality dropdowns
-    const languages = Array.from(
+    // Filter bar with English (All) + specific language/country + quality dropdowns
+    const specificLanguages = Array.from(
       new Set(catalog.map((v) => (v.country ? `${v.language} (${v.country})` : v.language)))
     ).sort();
+    const languages = ['English (All)', ...specificLanguages];
     const qualities = ['high', 'medium', 'low', 'x_low'];
 
     const filterBar = buildFilterBar({
@@ -477,7 +574,13 @@ export function openLocalVoicesModal(
       const q = searchQuery.trim().toLowerCase();
       const filtered: PiperVoiceInfo[] = catalog.filter((v) => {
         const langLabel = v.country ? `${v.language} (${v.country})` : v.language;
-        if (languageFilter !== 'all' && langLabel !== languageFilter) return false;
+        if (languageFilter === 'English (All)') {
+          if (!v.language.toLowerCase().startsWith('english') && !v.langCode.toLowerCase().startsWith('en')) {
+            return false;
+          }
+        } else if (languageFilter !== 'all' && langLabel !== languageFilter) {
+          return false;
+        }
         if (qualityFilter !== 'all' && v.quality !== qualityFilter) return false;
         if (installedOnly && !local.piper.isVoiceInstalled(v.key)) return false;
         if (
@@ -534,7 +637,7 @@ export function openLocalVoicesModal(
           prevBtn.textContent = previewingId === voice.key ? '…' : '▶ Preview';
           prevBtn.addEventListener(
             'click',
-            asyncHandler(() => runPreview('piper', voice.key))
+            asyncHandler(() => runPreview('piper', voice.key, prevBtn))
           );
           actions.append(prevBtn);
         }
@@ -553,10 +656,8 @@ export function openLocalVoicesModal(
             } else {
               try {
                 await local.installPiperVoice(voice);
-                await ctx.settings.update((s) => {
-                  s.speechLocal.mode = 'piper';
-                });
-                ctx.notify(`Installed Piper voice ${voice.name}.`, 3500);
+                await local.switchMode('piper');
+                ctx.notify(`Installed Piper voice ${voice.name} and switched to Piper TTS.`, 3500);
               } catch (error: unknown) {
                 ctx.notify(`Install failed: ${getErrorMessage(error)}`, 5500);
               }
@@ -615,14 +716,17 @@ export function openLocalVoicesModal(
     })
   );
 
+  cleanupOnClose = () => {
+    stopPreviewAudio();
+    unsub();
+  };
+
   const doneBtn = document.createElement('button');
   doneBtn.type = 'button';
   doneBtn.className = 'gc-btn gc-btn-primary';
   doneBtn.textContent = 'Done';
   doneBtn.addEventListener('click', () => {
-    unsub();
     modal.close();
-    onClosed?.();
   });
 
   modal.footerEl.append(footerUsage, clearAllBtn, doneBtn);

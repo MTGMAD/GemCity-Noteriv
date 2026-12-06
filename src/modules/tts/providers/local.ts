@@ -280,20 +280,66 @@ export class LocalSpeech implements SpeechProvider {
     return this.ctx.settings.get().speechLocal.mode === 'browser';
   }
 
+  /**
+   * Cleanly switch local engine mode (kokoro / piper / server / browser), release the old engine's
+   * ONNX session to free memory, select a valid voice for the new engine, and clear stale local
+   * per-use voice overrides so Notes, AI Answers, and Audio Exports actually use the new engine.
+   */
+  async switchMode(nextMode: 'kokoro' | 'piper' | 'server' | 'browser'): Promise<void> {
+    const prevMode = this.ctx.settings.get().speechLocal.mode;
+    if (prevMode === 'kokoro' && nextMode !== 'kokoro') {
+      await this.kokoro.releaseSession();
+    } else if (prevMode === 'piper' && nextMode !== 'piper') {
+      await this.piper.releaseSession();
+    }
+
+    await this.ctx.settings.update((s) => {
+      s.speechLocal.mode = nextMode;
+    });
+
+    const voices = this.getVoices();
+    const firstVoice = nextMode === 'browser' ? '' : (voices[0]?.id ?? '');
+    await this.ctx.settings.update((s) => {
+      const cur = s.speechLocal.voice.trim();
+      if (nextMode === 'browser') {
+        s.speechLocal.voice = '';
+      } else if (!voices.some((v) => v.id === cur)) {
+        s.speechLocal.voice = firstVoice;
+      }
+      // Clear stale local voice overrides (e.g. Kokoro voice left over when switching to Piper)
+      for (const useKey of ['answers', 'files'] as const) {
+        if (s.speechUses[useKey].provider === 'local') {
+          const overrideVoice = s.speechUses[useKey].voice.trim();
+          if (!voices.some((v) => v.id === overrideVoice)) {
+            s.speechUses[useKey].voice = firstVoice;
+          }
+        }
+      }
+    });
+    this.emitChange();
+  }
+
+  /**
+   * Preview a specific Kokoro or Piper voice directly WITHOUT mutating the user's active
+   * Speech provider, Local engine mode, or selected voice settings.
+   */
+  async previewVoice(
+    mode: 'kokoro' | 'piper',
+    voiceId: string,
+    sampleText: string,
+    signal?: AbortSignal
+  ): Promise<SpeechAudio> {
+    const settings = this.ctx.settings.get();
+    const speed = settings.ttsSpeed;
+    if (mode === 'kokoro') {
+      return this.kokoro.synthesize(sampleText, voiceId, settings.speechLocal.kokoroQuality, speed, signal);
+    }
+    return this.piper.synthesize(sampleText, voiceId, speed, signal);
+  }
+
   getRecommendedExportConcurrency(): number {
     const mode = this.ctx.settings.get().speechLocal.mode;
-    if (mode === 'kokoro' || mode === 'piper') {
-      return this.runtime.getRecommendedExportConcurrency();
-    }
-    return 3;
-  }
-
-  finishExport(): void {
-    this.runtime.trimWorkerPool(1);
-  }
-
-  abortWorkers(): void {
-    this.runtime.abortAllWorkers();
+    return mode === 'kokoro' || mode === 'piper' ? 1 : 3;
   }
 
   getSystemVoiceCount(): number {

@@ -157,9 +157,13 @@ export function renderTtsSettingsSection(
         { value: 'browser', label: 'System Speech (OS native)' },
       ],
       asyncHandler(async (val) => {
-        await ctx.settings.update((s) => {
-          s.speechLocal.mode = val;
-        });
+        if (localProvider) {
+          await localProvider.switchMode(val);
+        } else {
+          await ctx.settings.update((s) => {
+            s.speechLocal.mode = val;
+          });
+        }
         redraw();
       })
     );

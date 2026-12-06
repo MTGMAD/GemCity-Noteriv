@@ -1,6 +1,6 @@
 {
   "name": "gemcity-noteriv",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "All-in-one modular companion for Noteriv: multi-model AI chat, GemTTS text-to-speech, and GemAudio Player.",
   "main": "main.js",
   "scripts": {

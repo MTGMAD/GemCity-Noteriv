@@ -808,6 +808,92 @@ async function runTests() {
     }
   });
 
+  await test('Stale Noteriv .md-embed-missing audio chip immediately mounts GemPlayer when file exists on disk (bypasses 30s cache)', async () => {
+    setupDom();
+    const { api } = createMockNoterivApi({
+      'GemCity/Audio/fresh-export.mp3': buildTestTaggedMp3Base64(),
+    });
+    const plugin = loadBuiltPlugin();
+    await plugin.onLoad(api);
+
+    // Simulate Noteriv rendering a struck-through missing chip right after export/move
+    // because Noteriv's ATTACHMENT_LIST_TTL is 30 seconds!
+    const wrapper = document.createElement('span');
+    wrapper.className = 'md-embed-wrapper';
+    const chip = document.createElement('span');
+    chip.className = 'md-embed md-embed-missing';
+    chip.textContent = 'GemCity/Audio/fresh-export.mp3';
+    wrapper.append(chip);
+    document.body.append(wrapper);
+
+    await flush();
+    await flush();
+
+    assert.ok(
+      wrapper.querySelector('.gc-player-embed-host .gc-player-play-btn'),
+      'GemPlayer must mount immediately over stale .md-embed-missing chip when file exists on disk'
+    );
+    assert.ok(chip.classList.contains('gc-hidden-native-audio'), 'Stale struck-through chip must be hidden');
+    assert.equal(wrapper.querySelector('.gc-missing-audio-tag'), null, 'Must NOT show (missing audio file)');
+
+    await plugin.onUnload();
+  });
+
+  await test('VaultAdapter.rename falls back to bridge.rename when Noteriv renameUpdatingLinks returns { ok: false }', async () => {
+    setupDom();
+    let plainRenameCalls = 0;
+    const { api, state } = createMockNoterivApi({
+      'GemCity/Audio/fallback.mp3': buildTestTaggedMp3Base64(),
+      'Notes/Doc.md': '![[GemCity/Audio/fallback.mp3]]',
+    });
+    api.editor.setContent('![[GemCity/Audio/fallback.mp3]]');
+
+    global.window.electronAPI = {
+      listVaultFiles: async () => Array.from(state.files.keys()),
+      // Real Noteriv Rust RenameUpdateLinksResult returns an object { ok: false, error: ... }!
+      renameUpdatingLinks: async () => ({ ok: false, error: 'Simulated link-updater failure' }),
+      rename: async (oldAbs, newAbs) => {
+        plainRenameCalls++;
+        const oldRel = oldAbs.replace('/mock-vault/', '');
+        const newRel = newAbs.replace('/mock-vault/', '');
+        const data = state.files.get(oldRel);
+        if (data === undefined) return false;
+        state.files.delete(oldRel);
+        state.files.set(newRel, data);
+        return true;
+      },
+    };
+
+    try {
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const el = document.createElement('div');
+      document.body.append(el);
+      state.codeBlockProcessors.get('gemplayer')('GemCity/Audio/fallback.mp3', el, {
+        source: 'GemCity/Audio/fallback.mp3',
+        language: 'gemplayer',
+        sourcePath: 'Notes/Doc.md',
+      });
+      await flush();
+
+      el.querySelector('button[aria-label="Rename or move"]').click();
+      await flush();
+      document.querySelector('.gc-modal input[aria-label="Vault folder"]').value = 'Moved';
+      document.querySelector('.gc-modal .gc-btn-primary').click();
+      await flush();
+
+      assert.equal(plainRenameCalls, 1, 'Must fall back to bridge.rename when renameUpdatingLinks returns { ok: false }');
+      assert.equal(state.files.has('Moved/fallback.mp3'), true, 'File must actually be moved on disk');
+      assert.equal(api.editor.getContent(), '![[Moved/fallback.mp3]]', 'Active note link must update');
+      assert.equal(document.querySelector('.gc-modal'), null, 'Modal must close immediately');
+
+      await plugin.onUnload();
+    } finally {
+      delete global.window.electronAPI;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

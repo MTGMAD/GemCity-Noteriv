@@ -613,21 +613,87 @@ export class GemAudioPlayerModule implements GemModule {
       }
     };
 
-    const annotateMissingAudioEmbeds = (root: ParentNode) => {
+    // Also handle `.md-embed-wrapper` audio chips that Noteriv temporarily marks `.md-embed-missing`
+    // because Noteriv's internal `attachments` cache has a 30-second TTL after Export or Move!
+    const enhancePendingOrMissingAudioEmbeds = (root: ParentNode) => {
+      const wrappers: HTMLElement[] = [];
+      if (root instanceof HTMLElement && root.classList.contains('md-embed-wrapper')) {
+        wrappers.push(root);
+      }
       root
         .querySelectorAll<HTMLElement>('.md-embed-wrapper:not([data-gc-missing-checked])')
-        .forEach((wrapper) => {
+        .forEach((w) => wrappers.push(w));
+
+      for (const wrapper of wrappers) {
+        if (wrapper.dataset.gcMissingChecked === 'true') continue;
+        if (wrapper.querySelector('audio, .gc-player, .gc-player-embed-host')) continue;
+        const chipEl = wrapper.querySelector<HTMLElement>('.md-embed') ?? wrapper;
+        const rawText = (chipEl.textContent || '')
+          .replace(/^[\u2190-\u21ff\u2300-\u27bf\ud83c-\udbff\udc00-\udfff\s]+/, '')
+          .trim();
+        const targetPart = rawText.split('|')[0].split('#')[0].trim();
+        if (!targetPart || !isAudioPath(targetPart)) continue;
+
+        const relPath = this.toVaultRelativePath(ctx, targetPart);
+        if (!relPath) continue;
+        wrapper.dataset.gcMissingChecked = 'true';
+
+        // Fast path: if we already have a parked live GemPlayer (e.g. just renamed/moved!), attach synchronously!
+        const recycled = this.claimParkedEntry(relPath);
+        if (recycled) {
+          Array.from(wrapper.children).forEach((child) => {
+            if (child instanceof HTMLElement && !child.classList.contains('gc-player-embed-host')) {
+              child.classList.add('gc-hidden-native-audio');
+            }
+          });
+          wrapper.append(recycled.host);
+          this.domPlayers.set(wrapper as unknown as HTMLAudioElement, recycled);
+          continue;
+        }
+
+        // Otherwise check on disk right away: if the file exists (just exported or moved before
+        // Noteriv's 30s attachment cache refreshed), mount GemPlayer immediately!
+        void (async () => {
+          const existsOnDisk = await ctx.vault.exists(relPath);
+          if (!this.loaded || !wrapper.isConnected) return;
           if (wrapper.querySelector('audio, .gc-player, .gc-player-embed-host')) return;
-          const text = (wrapper.textContent || '').trim();
-          if (!text || !isAudioPath(text)) return;
-          wrapper.dataset.gcMissingChecked = 'true';
+
+          if (existsOnDisk) {
+            Array.from(wrapper.children).forEach((child) => {
+              if (child instanceof HTMLElement) {
+                child.classList.add('gc-hidden-native-audio');
+              }
+            });
+            const host = document.createElement('div');
+            host.className = 'gc-player-embed-host md-img-wrapper';
+            host.setAttribute('contenteditable', 'false');
+            wrapper.append(host);
+            const player = await this.mountIntoContainer(ctx, host, relPath);
+            if (!player || !this.loaded) {
+              player?.destroy();
+              host.remove();
+              return;
+            }
+            const entry: MountedDomEntry = { relPath, player, host };
+            if (wrapper.isConnected) {
+              this.domPlayers.set(wrapper as unknown as HTMLAudioElement, entry);
+            } else {
+              this.parkEntry(entry);
+            }
+            return;
+          }
+
+          // Truly missing on disk -> annotate clearly
           wrapper.classList.add('gc-missing-audio-badge');
-          wrapper.title = `${text} — audio file is missing or was deleted`;
-          const note = document.createElement('span');
-          note.className = 'gc-missing-audio-tag';
-          note.textContent = ' (missing audio file)';
-          wrapper.append(note);
-        });
+          wrapper.title = `${relPath} — audio file is missing or was deleted`;
+          if (!wrapper.querySelector('.gc-missing-audio-tag')) {
+            const note = document.createElement('span');
+            note.className = 'gc-missing-audio-tag';
+            note.textContent = ' (missing audio file)';
+            wrapper.append(note);
+          }
+        })();
+      }
     };
 
     const scanAddedNode = (node: Node) => {
@@ -642,7 +708,7 @@ export class GemAudioPlayerModule implements GemModule {
             'audio.md-embed-audio-player:not([data-gc-enhanced]), audio[data-local-media]:not([data-gc-enhanced])'
           )
           .forEach((audio) => enhanceAudioSync(audio));
-        annotateMissingAudioEmbeds(node);
+        enhancePendingOrMissingAudioEmbeds(node);
       }
     };
 
@@ -700,7 +766,7 @@ export class GemAudioPlayerModule implements GemModule {
         'audio.md-embed-audio-player:not([data-gc-enhanced]), audio[data-local-media]:not([data-gc-enhanced])'
       )
       .forEach((audio) => enhanceAudioSync(audio));
-    annotateMissingAudioEmbeds(document);
+    enhancePendingOrMissingAudioEmbeds(document);
     syncActiveAudioLines();
   }
 

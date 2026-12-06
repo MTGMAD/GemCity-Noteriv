@@ -76,20 +76,28 @@ export function removeAudioEmbedFromMarkdown(markdown: string, audioRelativePath
  * Rewrites all embeds/links pointing to `oldRelativePath` (`![[...]]`, ` ```gemplayer `, and
  * Markdown `[...](...)` links) to `newRelativePath`, preserving any `#anchor` or `|alias`.
  */
+function safeDecodeUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function rewriteAudioEmbedInMarkdown(
   markdown: string,
   oldRelativePath: string,
   newRelativePath: string
 ): string {
-  const cleanOld = normalizeVaultPath(oldRelativePath);
-  const cleanNew = normalizeVaultPath(newRelativePath);
+  const cleanOld = normalizeVaultPath(safeDecodeUri(oldRelativePath));
+  const cleanNew = normalizeVaultPath(safeDecodeUri(newRelativePath));
   if (!cleanOld || !cleanNew || cleanOld === cleanNew) return markdown;
 
   const cleanOldLower = cleanOld.toLowerCase();
   const oldBaseLower = cleanOldLower.split('/').pop() || cleanOldLower;
 
   const matchesOldTarget = (rawTarget: string): boolean => {
-    const normalized = normalizeVaultPath(rawTarget.trim()).toLowerCase();
+    const normalized = normalizeVaultPath(safeDecodeUri(rawTarget.trim())).toLowerCase();
     if (!normalized) return false;
     return (
       normalized === cleanOldLower ||

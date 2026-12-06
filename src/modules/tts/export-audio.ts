@@ -164,17 +164,19 @@ function createExportProgressUi(onCancel: () => void): ExportProgressUi {
   card.append(header, barTrack, detailEl, tipEl);
   document.body.append(card);
 
-  const startedAt = Date.now();
+  let startedAt = Date.now();
+  let firstChunkDoneAt = 0;
 
   return {
     setStart: (info) => {
+      startedAt = Date.now();
+      firstChunkDoneAt = 0;
       titleEl.textContent = `Exporting · ${info.providerLabel} · ${info.modelLabel}`;
-      const workersText = info.isLocalCpu && info.concurrency > 1 ? ` (${info.concurrency} CPU workers)` : '';
-      detailEl.textContent = `Chunk 0 / ${info.totalChunks} (0%)${workersText}`;
+      detailEl.textContent = `Chunk 0 / ${info.totalChunks} (0%)`;
       if (info.isLocalCpu && info.totalChunks > 4) {
         tipEl.classList.remove('is-hidden');
         tipEl.textContent =
-          'Local CPU WASM takes longer on long notes. For instant exports, set Audio exports to Piper TTS, Local Server, or OpenRouter in Settings → Speech.';
+          'Running locally on CPU WebAssembly. For faster exports on long notes, try Piper TTS, Local Server, or OpenRouter under Settings → Speech.';
       }
     },
     setProgress: (completed, total, stage) => {
@@ -184,11 +186,19 @@ function createExportProgressUi(onCancel: () => void): ExportProgressUi {
         detailEl.textContent = stage;
         return;
       }
-      const elapsedSec = (Date.now() - startedAt) / 1000;
-      const eta =
-        completed > 0 && completed < total
-          ? formatEta((elapsedSec / completed) * (total - completed))
-          : '';
+      const now = Date.now();
+      if (completed === 1 && firstChunkDoneAt === 0) {
+        firstChunkDoneAt = now;
+      }
+      let eta = '';
+      if (completed > 0 && completed < total) {
+        // After chunk 2+, compute steady rate excluding chunk-1 model warm-up so ETA never jumps wildly.
+        const secPerChunk =
+          completed >= 2 && firstChunkDoneAt > 0
+            ? (now - firstChunkDoneAt) / 1000 / (completed - 1)
+            : (now - startedAt) / 1000 / completed;
+        eta = formatEta(secPerChunk * (total - completed));
+      }
       detailEl.textContent = `Chunk ${completed} / ${total} (${pct}%)${eta ? ` · ${eta}` : ''}`;
     },
     destroy: () => {

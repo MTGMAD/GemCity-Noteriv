@@ -209,15 +209,28 @@ export class KokoroLocalEngine {
     await this.store.deletePrefix('kokoro/voices/');
   }
 
-  async synthesize(
+  synthesize(
     text: string,
     voiceId: string,
     preferredQuality: LocalKokoroQuality,
     speed: number,
     signal?: AbortSignal
   ): Promise<SpeechAudio> {
-    if (signal?.aborted) throw new Error('Cancelled');
+    const job = this.queue.then(() => {
+      if (signal?.aborted) throw new Error('Cancelled');
+      return this.runSynthesize(text, voiceId, preferredQuality, speed, signal);
+    });
+    this.queue = job.catch(() => undefined);
+    return job;
+  }
 
+  private async runSynthesize(
+    text: string,
+    voiceId: string,
+    preferredQuality: LocalKokoroQuality,
+    speed: number,
+    signal?: AbortSignal
+  ): Promise<SpeechAudio> {
     const quality = this.getReadyQuality(preferredQuality);
     if (!quality) {
       throw new Error(
@@ -232,81 +245,15 @@ export class KokoroLocalEngine {
       );
     }
 
-    const [vocab, voiceStyleData] = await Promise.all([
+    const [ort, session, vocab, voiceStyleData] = await Promise.all([
+      this.runtime.getOrt(),
+      this.getSession(quality),
       this.getVocab(),
       this.getVoiceEmbedding(voiceInfo.id),
     ]);
     if (signal?.aborted) throw new Error('Cancelled');
 
-    const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
-    const sessionId = `kokoro:${quality}`;
-    const maxWorkers = this.runtime.getRecommendedExportConcurrency();
-
-    // 1. Preferred path: run phonemization + ONNX inference in parallel across the Web Worker pool
-    const workerRes = await this.runtime.withWorker<SpeechAudio>(
-      maxWorkers,
-      async (worker) => {
-        const phonemes = await this.textToKokoroPhonemes(text, voiceInfo, (batch, lang) =>
-          this.runtime.phonemizeBatch(batch, lang, worker)
-        );
-        if (signal?.aborted) throw new Error('Cancelled');
-
-        const tokenIds = this.tokenizePhonemes(phonemes, vocab);
-        if (tokenIds.length <= 2) {
-          return { data: pcmToWav(new ArrayBuffer(9600), KOKORO_SAMPLE_RATE), mimeType: 'audio/wav' };
-        }
-
-        const styleIndex = Math.min(Math.max(tokenIds.length - 2, 0), 509);
-        const styleOffset = styleIndex * KOKORO_STYLE_DIM;
-        const styleSlice =
-          styleOffset + KOKORO_STYLE_DIM <= voiceStyleData.length
-            ? voiceStyleData.slice(styleOffset, styleOffset + KOKORO_STYLE_DIM)
-            : voiceStyleData.slice(0, KOKORO_STYLE_DIM);
-
-        await worker.ensureSession(sessionId, async () => {
-          const modelBuf = await this.store.getBytes(KokoroLocalEngine.modelKey(quality));
-          if (!modelBuf) {
-            throw new Error(`Kokoro-82M (${quality}) model weights not found in local storage.`);
-          }
-          return modelBuf;
-        });
-        if (signal?.aborted) throw new Error('Cancelled');
-
-        const waveform = await worker.runKokoro(sessionId, tokenIds, styleSlice, clampedSpeed);
-        const pcm = float32ToInt16Pcm(waveform);
-        return {
-          data: pcmToWav(pcm, KOKORO_SAMPLE_RATE),
-          mimeType: 'audio/wav',
-        };
-      },
-      signal
-    );
-
-    if (workerRes.ok) {
-      return workerRes.value;
-    }
-
-    // 2. Main-thread fallback (serialized via queue + explicit UI yields so Noteriv stays responsive)
-    const job = this.queue.then(() => {
-      if (signal?.aborted) throw new Error('Cancelled');
-      return this.runSynthesizeMainThread(text, voiceInfo, quality, vocab, voiceStyleData, clampedSpeed, signal);
-    });
-    this.queue = job.catch(() => undefined);
-    return job;
-  }
-
-  private async runSynthesizeMainThread(
-    text: string,
-    voiceInfo: KokoroVoiceInfo,
-    quality: LocalKokoroQuality,
-    vocab: Map<string, number>,
-    voiceStyleData: Float32Array,
-    clampedSpeed: number,
-    signal?: AbortSignal
-  ): Promise<SpeechAudio> {
-    const phonemes = await this.textToKokoroPhonemes(text, voiceInfo, (batch, lang) =>
-      this.runtime.phonemizeBatch(batch, lang)
-    );
+    const phonemes = await this.textToKokoroPhonemes(text, voiceInfo);
     if (signal?.aborted) throw new Error('Cancelled');
 
     const tokenIds = this.tokenizePhonemes(phonemes, vocab);
@@ -321,11 +268,9 @@ export class KokoroLocalEngine {
         ? voiceStyleData.slice(styleOffset, styleOffset + KOKORO_STYLE_DIM)
         : voiceStyleData.slice(0, KOKORO_STYLE_DIM);
 
-    await yieldToUi();
-    const [ort, session] = await Promise.all([this.runtime.getOrt(), this.getSession(quality)]);
-    if (signal?.aborted) throw new Error('Cancelled');
-
     const bigIds = BigInt64Array.from(tokenIds, (n) => BigInt(n));
+    const clampedSpeed = Math.max(0.25, Math.min(4.0, speed));
+
     const feeds = {
       input_ids: new ort.Tensor('int64', bigIds, [1, bigIds.length]),
       style: new ort.Tensor('float32', styleSlice, [1, KOKORO_STYLE_DIM]),
@@ -333,6 +278,7 @@ export class KokoroLocalEngine {
     };
 
     await yieldToUi();
+    if (signal?.aborted) throw new Error('Cancelled');
     const outputs = await session.run(feeds);
     const waveformTensor = outputs.waveform ?? outputs.audio ?? Object.values(outputs)[0];
     if (!waveformTensor || !(waveformTensor.data instanceof Float32Array)) {
@@ -347,11 +293,7 @@ export class KokoroLocalEngine {
     };
   }
 
-  private async textToKokoroPhonemes(
-    text: string,
-    voice: KokoroVoiceInfo,
-    runBatch: (texts: string[], lang: string) => Promise<Array<{ phonemes: string[] }>>
-  ): Promise<string> {
+  private async textToKokoroPhonemes(text: string, voice: KokoroVoiceInfo): Promise<string> {
     const normalized = normalizeKokoroText(text);
     if (!normalized) return '';
 
@@ -371,7 +313,7 @@ export class KokoroLocalEngine {
       segments.push({ isPunct: false, text: normalized.slice(lastIndex) });
     }
 
-    // Batch ALL non-punctuation text segments into ONE single phonemizeBatch call
+    // Batch ALL non-punctuation text segments into ONE single reused WASM call (~2ms)
     const textIndices: number[] = [];
     const textBatch: string[] = [];
     for (let i = 0; i < segments.length; i++) {
@@ -382,7 +324,8 @@ export class KokoroLocalEngine {
       }
     }
 
-    const batchResults = textBatch.length > 0 ? await runBatch(textBatch, voice.espeakLang) : [];
+    const batchResults =
+      textBatch.length > 0 ? await this.runtime.phonemizeBatch(textBatch, voice.espeakLang) : [];
 
     const phonemizedBySeg = new Map<number, string>();
     for (let i = 0; i < textIndices.length; i++) {
@@ -427,6 +370,7 @@ export class KokoroLocalEngine {
     const ort = await this.runtime.getOrt();
     this.session = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
       executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
     });
     this.sessionQuality = quality;
     return this.session;
@@ -460,10 +404,7 @@ export class KokoroLocalEngine {
     return floats;
   }
 
-  private async releaseSession(): Promise<void> {
-    if (this.sessionQuality) {
-      await this.runtime.releaseWorkerSession(`kokoro:${this.sessionQuality}`);
-    }
+  async releaseSession(): Promise<void> {
     if (this.session?.release) {
       await this.session.release().catch(() => undefined);
     }

@@ -883,7 +883,20 @@ export class GemPlayer {
 
     modal.bodyEl.append(nameLabel, nameRow, folderLabel, folderRow, folderSelect, hint);
 
+    let saving = false;
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gc-btn';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', () => modal.close());
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'gc-btn gc-btn-primary';
+    saveBtn.textContent = 'Save';
+
     const performSave = asyncHandler(async () => {
+      if (saving) return;
       const cleanName = nameInput.value
         .trim()
         .replace(ext ? new RegExp(`${ext.replace('.', '\\.')}$`, 'i') : /^$/, '')
@@ -907,14 +920,18 @@ export class GemPlayer {
         return;
       }
 
-      if (await this.ctx.vault.exists(nextPath)) {
-        this.ctx.notify(`A file named "${nextFileName}" already exists in that folder.`, 4500);
-        return;
-      }
+      saving = true;
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Moving…';
 
       const oldPath = this.filePath;
       this.onBeforeRenameCb?.(oldPath);
       try {
+        if (await this.ctx.vault.exists(nextPath)) {
+          this.ctx.notify(`A file named "${nextFileName}" already exists in that folder.`, 4500);
+          return;
+        }
+
         const ok = await this.ctx.vault.rename(oldPath, nextPath);
         if (!ok) {
           this.ctx.notify(`Could not move/rename ${oldPath}.`, 4500);
@@ -933,7 +950,7 @@ export class GemPlayer {
         this.filenameEl.title = nextPath;
         this.onRenamedCb?.(oldPath, nextPath);
 
-        // 1. Update the currently open note directly in CodeMirror so it saves the new path immediately.
+        // 1. Update the currently open note directly in CodeMirror immediately so it saves the new path.
         let updatedActiveEditor = false;
         const editorContent = this.ctx.api.editor.getContent();
         if (editorContent !== null) {
@@ -944,35 +961,35 @@ export class GemPlayer {
           }
         }
 
-        // 2. Also update any other Markdown notes in the vault referencing the old audio path.
+        // Close modal immediately — never block UI waiting on a vault-wide scan!
+        this.ctx.notify(`Moved to ${nextPath}`, 3500);
+        modal.close();
+
+        // 2. Update any other closed Markdown notes in the vault asynchronously in the background.
         const currentFile = this.ctx.api.app.currentFile;
         const activeRel = currentFile
           ? this.ctx.vault.toRelativePath(currentFile) ?? normalizeVaultPath(currentFile)
           : null;
-        let updatedOtherNotes = 0;
-        try {
-          const mdFiles = await this.ctx.vault.listMarkdownFiles();
-          for (const mdPath of mdFiles) {
-            if (updatedActiveEditor && activeRel && mdPath === activeRel) continue;
-            const raw = await this.ctx.vault.readText(mdPath);
-            if (!raw) continue;
-            const rewritten = rewriteAudioEmbedInMarkdown(raw, oldPath, nextPath);
-            if (rewritten !== raw) {
-              if (await this.ctx.vault.writeText(mdPath, rewritten)) {
-                updatedOtherNotes++;
+        void (async () => {
+          try {
+            const mdFiles = await this.ctx.vault.listMarkdownFiles();
+            for (const mdPath of mdFiles) {
+              if (updatedActiveEditor && activeRel && mdPath === activeRel) continue;
+              const raw = await this.ctx.vault.readText(mdPath);
+              if (!raw) continue;
+              const rewritten = rewriteAudioEmbedInMarkdown(raw, oldPath, nextPath);
+              if (rewritten !== raw) {
+                await this.ctx.vault.writeText(mdPath, rewritten);
               }
             }
+          } catch {
+            // Best-effort background cross-note update
           }
-        } catch {
-          // Best-effort vault-wide link update; active note is already updated above.
-        }
-
-        const totalNotes = (updatedActiveEditor ? 1 : 0) + updatedOtherNotes;
-        const linkNote =
-          totalNotes > 0 ? ` (updated ${totalNotes} ${totalNotes === 1 ? 'note' : 'notes'})` : '';
-        this.ctx.notify(`Moved to ${nextPath}${linkNote}`, 3500);
-        modal.close();
+        })();
       } finally {
+        saving = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save';
         this.onAfterRenameCb?.(oldPath);
       }
     });
@@ -980,17 +997,6 @@ export class GemPlayer {
     nameInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') performSave();
     });
-
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'gc-btn';
-    cancelBtn.textContent = 'Cancel';
-    cancelBtn.addEventListener('click', () => modal.close());
-
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    saveBtn.className = 'gc-btn gc-btn-primary';
-    saveBtn.textContent = 'Save';
     saveBtn.addEventListener('click', performSave);
 
     modal.footerEl.append(cancelBtn, saveBtn);

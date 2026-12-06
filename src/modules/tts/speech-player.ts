@@ -510,7 +510,7 @@ export class SpeechPlayer {
       provider.id === 'local' &&
       (settings.speechLocal.mode === 'kokoro' || settings.speechLocal.mode === 'piper');
     const maxChunkSize = isLocalInApp
-      ? Math.min(400, this.getChunkSize(provider))
+      ? Math.min(500, this.getChunkSize(provider))
       : this.getChunkSize(provider);
     const chunks = TextChunker.chunkText(text, settings.ttsChunkStrategy, maxChunkSize);
     if (chunks.length === 0) throw new Error('No speakable text to export.');
