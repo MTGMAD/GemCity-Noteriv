@@ -154,8 +154,12 @@ export class AudioToolbar {
     this.playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
 
     if (snap.active) {
-      const progress = snap.chunkCount > 1 ? ` (${snap.chunkIndex + 1}/${snap.chunkCount})` : '';
-      this.labelEl.textContent = `🔊 ${snap.label}${progress}`;
+      if (snap.loading) {
+        this.labelEl.textContent = `⏳ Preparing ${snap.label}…`;
+      } else {
+        const progress = snap.chunkCount > 1 ? ` (${snap.chunkIndex + 1}/${snap.chunkCount})` : '';
+        this.labelEl.textContent = `🔊 ${snap.label}${progress}`;
+      }
     } else if (activePlayback) {
       this.labelEl.textContent = `🎵 ${activePlayback.label}`;
     } else {

@@ -12,7 +12,7 @@ import type { LocalKokoroQuality } from '../types';
 
 type LocalModalTab = 'kokoro' | 'piper';
 
-const SAMPLE_SENTENCE = 'Hello! This is how my voice sounds running locally on your computer.';
+const SAMPLE_SENTENCE = 'Hello! Here is how I sound.';
 
 export function openLocalVoicesModal(
   ctx: PluginContext,
@@ -125,15 +125,28 @@ export function openLocalVoicesModal(
   };
 
   const runPreview = async (mode: 'kokoro' | 'piper', voiceId: string, btn: HTMLButtonElement) => {
+    if (previewingId === voiceId) {
+      stopPreviewAudio();
+      previewingId = null;
+      if (btn.isConnected) {
+        btn.disabled = local.getInstallJob() !== null;
+        btn.textContent = '▶ Preview';
+      }
+      return;
+    }
     stopPreviewAudio();
     previewingId = voiceId;
     btn.disabled = true;
-    btn.textContent = '…';
+    btn.textContent = '⏳…';
     const abort = new AbortController();
     previewAbort = abort;
     try {
       const audio = await local.previewVoice(mode, voiceId, SAMPLE_SENTENCE, abort.signal);
       if (abort.signal.aborted) return;
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '■ Stop';
+      }
       const blob = new Blob([audio.data], { type: audio.mimeType });
       const url = URL.createObjectURL(blob);
       activePreviewUrl = url;
@@ -142,6 +155,7 @@ export function openLocalVoicesModal(
       await new Promise<void>((resolve) => {
         el.onended = () => resolve();
         el.onerror = () => resolve();
+        el.onpause = () => resolve();
         const p = el.play();
         if (p && typeof p.catch === 'function') {
           p.catch(() => resolve());

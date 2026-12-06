@@ -130,6 +130,7 @@ export class LocalSpeech implements SpeechProvider {
   private installAbort: AbortController | null = null;
   private installJob: LocalInstallJob | null = null;
   private readonly changeListeners = new Set<() => void>();
+  private readonly previewCache = new Map<string, SpeechAudio>();
   private unsubStore: (() => void) | null = null;
 
   constructor(private readonly ctx: PluginContext) {
@@ -194,6 +195,7 @@ export class LocalSpeech implements SpeechProvider {
       window.speechSynthesis.removeEventListener('voiceschanged', this.voicesChangedListener);
       this.voicesChangedListener = null;
     }
+    this.previewCache.clear();
     void this.kokoro.dispose();
     void this.piper.dispose();
     this.runtime.dispose();
@@ -267,6 +269,7 @@ export class LocalSpeech implements SpeechProvider {
 
   async clearAllLocalStorage(): Promise<void> {
     this.cancelInstall();
+    this.previewCache.clear();
     await this.kokoro.dispose();
     await this.piper.dispose();
     this.runtime.dispose();
@@ -322,6 +325,7 @@ export class LocalSpeech implements SpeechProvider {
   /**
    * Preview a specific Kokoro or Piper voice directly WITHOUT mutating the user's active
    * Speech provider, Local engine mode, or selected voice settings.
+   * Caches recent preview clips in memory so repeated previews play instantaneously.
    */
   async previewVoice(
     mode: 'kokoro' | 'piper',
@@ -331,10 +335,31 @@ export class LocalSpeech implements SpeechProvider {
   ): Promise<SpeechAudio> {
     const settings = this.ctx.settings.get();
     const speed = settings.ttsSpeed;
-    if (mode === 'kokoro') {
-      return this.kokoro.synthesize(sampleText, voiceId, settings.speechLocal.kokoroQuality, speed, signal);
+    const quality =
+      mode === 'kokoro'
+        ? (this.kokoro.getReadyQuality(settings.speechLocal.kokoroQuality) ?? settings.speechLocal.kokoroQuality)
+        : 'piper';
+    const cacheKey = JSON.stringify([mode, quality, voiceId, speed, sampleText]);
+    const cached = this.previewCache.get(cacheKey);
+    if (cached) {
+      return cached;
     }
-    return this.piper.synthesize(sampleText, voiceId, speed, signal);
+
+    const audio =
+      mode === 'kokoro'
+        ? await this.kokoro.synthesize(sampleText, voiceId, settings.speechLocal.kokoroQuality, speed, signal)
+        : await this.piper.synthesize(sampleText, voiceId, speed, signal);
+
+    if (!signal?.aborted) {
+      this.previewCache.set(cacheKey, audio);
+      if (this.previewCache.size > 24) {
+        const oldest = this.previewCache.keys().next().value;
+        if (typeof oldest === 'string') {
+          this.previewCache.delete(oldest);
+        }
+      }
+    }
+    return audio;
   }
 
   getRecommendedExportConcurrency(): number {
@@ -383,7 +408,10 @@ export class LocalSpeech implements SpeechProvider {
 
   getModelName(): string {
     const local = this.ctx.settings.get().speechLocal;
-    if (local.mode === 'kokoro') return `kokoro-82m-${local.kokoroQuality}`;
+    if (local.mode === 'kokoro') {
+      const q = this.kokoro.getReadyQuality(local.kokoroQuality) ?? local.kokoroQuality;
+      return `kokoro-82m-${q}`;
+    }
     if (local.mode === 'piper') return `piper-${this.getVoice() || 'vits'}`;
     if (local.mode === 'browser') return 'system-speech';
     return local.serverModel || 'kokoro';
@@ -391,7 +419,10 @@ export class LocalSpeech implements SpeechProvider {
 
   getModelLabel(): string {
     const local = this.ctx.settings.get().speechLocal;
-    if (local.mode === 'kokoro') return `Kokoro-82M (${local.kokoroQuality}, offline)`;
+    if (local.mode === 'kokoro') {
+      const q = this.kokoro.getReadyQuality(local.kokoroQuality) ?? local.kokoroQuality;
+      return `Kokoro-82M (${q}, offline)`;
+    }
     if (local.mode === 'piper') return 'Piper VITS (offline)';
     if (local.mode === 'browser') return 'System Speech (OS native)';
     const resolved = resolveLocalServerEndpoint(local.serverUrl, local.serverModel);

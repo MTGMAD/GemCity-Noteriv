@@ -231,6 +231,7 @@ export class KokoroLocalEngine {
     speed: number,
     signal?: AbortSignal
   ): Promise<SpeechAudio> {
+    await this.store.init();
     const quality = this.getReadyQuality(preferredQuality);
     if (!quality) {
       throw new Error(
@@ -245,15 +246,13 @@ export class KokoroLocalEngine {
       );
     }
 
-    const [ort, session, vocab, voiceStyleData] = await Promise.all([
+    const [ort, session, vocab, voiceStyleData, phonemes] = await Promise.all([
       this.runtime.getOrt(),
       this.getSession(quality),
       this.getVocab(),
       this.getVoiceEmbedding(voiceInfo.id),
+      this.textToKokoroPhonemes(text, voiceInfo),
     ]);
-    if (signal?.aborted) throw new Error('Cancelled');
-
-    const phonemes = await this.textToKokoroPhonemes(text, voiceInfo);
     if (signal?.aborted) throw new Error('Cancelled');
 
     const tokenIds = this.tokenizePhonemes(phonemes, vocab);
@@ -370,7 +369,7 @@ export class KokoroLocalEngine {
     const ort = await this.runtime.getOrt();
     this.session = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
       executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
+      graphOptimizationLevel: 'extended',
     });
     this.sessionQuality = quality;
     return this.session;

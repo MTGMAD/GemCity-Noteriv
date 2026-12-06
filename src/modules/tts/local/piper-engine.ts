@@ -294,6 +294,7 @@ export class PiperLocalEngine {
     speed: number,
     signal?: AbortSignal
   ): Promise<SpeechAudio> {
+    await this.store.init();
     const parsed = splitPiperVoiceSpec(voiceSpec);
     const voiceKey = this.isVoiceInstalled(parsed.key)
       ? parsed.key
@@ -304,14 +305,16 @@ export class PiperLocalEngine {
       );
     }
 
-    const [ort, session, config] = await Promise.all([
+    const configAndPhonemes = this.loadConfig(voiceKey).then(async (cfg) => ({
+      config: cfg,
+      phonemized: await this.runtime.phonemize(text, cfg.espeak.voice),
+    }));
+
+    const [ort, session, { config, phonemized }] = await Promise.all([
       this.runtime.getOrt(),
       this.getSession(voiceKey),
-      this.loadConfig(voiceKey),
+      configAndPhonemes,
     ]);
-    if (signal?.aborted) throw new Error('Cancelled');
-
-    const phonemized = await this.runtime.phonemize(text, config.espeak.voice);
     if (signal?.aborted) throw new Error('Cancelled');
 
     const ids = mapPhonemesToPiperIds(
@@ -387,7 +390,7 @@ export class PiperLocalEngine {
     const ort = await this.runtime.getOrt();
     this.session = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
       executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
+      graphOptimizationLevel: 'extended',
     });
     this.sessionVoiceKey = voiceKey;
     return this.session;

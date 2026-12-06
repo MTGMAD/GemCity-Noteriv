@@ -26,7 +26,36 @@ interface ActiveRuntime {
   unsubscribers: Array<() => void>;
 }
 
+interface GlobalLifecycleHost {
+  generation: number;
+  chain: Promise<void>;
+  unloadActive: (() => Promise<void>) | null;
+}
+
+const GLOBAL_LIFECYCLE_KEY = '__gemcityNoterivLifecycle';
+
 let runtime: ActiveRuntime | null = null;
+
+function getGlobalLifecycleHost(): GlobalLifecycleHost {
+  const scope = globalThis as Record<string, unknown>;
+  const existing = scope[GLOBAL_LIFECYCLE_KEY];
+  if (
+    typeof existing === 'object' &&
+    existing !== null &&
+    'generation' in existing &&
+    'chain' in existing &&
+    'unloadActive' in existing
+  ) {
+    return existing as GlobalLifecycleHost;
+  }
+  const created: GlobalLifecycleHost = {
+    generation: 0,
+    chain: Promise.resolve(),
+    unloadActive: null,
+  };
+  scope[GLOBAL_LIFECYCLE_KEY] = created;
+  return created;
+}
 
 function updateStatusBar(ctx: PluginContext): void {
   const statuses = ctx.modules.getStatuses();
@@ -49,85 +78,10 @@ function updateStatusBar(ctx: PluginContext): void {
   });
 }
 
-export async function onLoad(api: PluginAPI): Promise<void> {
-  if (runtime) {
-    await onUnload();
+async function teardownRuntime(current: ActiveRuntime): Promise<void> {
+  if (runtime === current) {
+    runtime = null;
   }
-
-  const styles = new StyleManager();
-  styles.inject(stylesCss);
-
-  const events = new EventBus();
-  const vault = new VaultAdapter(api);
-  const settings = new SettingsStore(vault, events);
-  const modules = new ModuleManager();
-  const contextMenu = new EditorContextMenuManager(api);
-
-  modules.register(new GemAudioPlayerModule());
-  modules.register(new GemTtsModule());
-  modules.register(new GemAiModule());
-
-  const ctx = new PluginContext(api, vault, settings, events, modules, contextMenu);
-  modules.attachContext(ctx);
-  contextMenu.start();
-
-  // Playback controls in right-click menu whenever audio (GemPlayer or GemTTS) is playing
-  contextMenu.registerProvider('playback', () => {
-    const active = ctx.activePlayback;
-    if (!active) return [];
-    return [
-      {
-        id: 'playback-toggle',
-        label: active.isPlaying() ? '⏸ GemCity: Pause audio' : '▶ GemCity: Resume audio',
-        onClick: () => {
-          if (active.isPlaying()) active.pause();
-          else active.resume();
-        },
-      },
-      {
-        id: 'playback-stop',
-        label: '■ GemCity: Stop audio',
-        onClick: () => active.stop(),
-      },
-    ];
-  });
-
-  try {
-    await settings.load();
-  } catch (error: unknown) {
-    console.error('GemCity: failed to load settings, using defaults:', error);
-    ctx.notify(`GemCity: Could not read saved settings (${getErrorMessage(error)})`, 5000);
-  }
-
-  // Ensure default GemCity vault folder structure exists (Chats, Audio, Prompts)
-  const s = settings.get();
-  await vault.ensureFolders([s.chatSaveFolder, s.audioSaveFolder, s.promptSaveFolder]);
-
-  // Register Settings Tab
-  api.ui.addSettingsTab({
-    id: SETTINGS_TAB_ID,
-    name: 'GemCity',
-    render: (container) => renderSettingsTab(container, ctx),
-  });
-
-  // Load enabled modules
-  await modules.loadEnabled();
-
-  // Status bar synced with module toggles & playback state
-  updateStatusBar(ctx);
-  const unsubscribers = [
-    events.on('module-toggled', () => updateStatusBar(ctx)),
-    events.on('playback-changed', () => updateStatusBar(ctx)),
-  ];
-
-  runtime = { ctx, styles, unsubscribers };
-  console.debug('GemCity for Noteriv loaded.');
-}
-
-export async function onUnload(): Promise<void> {
-  if (!runtime) return;
-  const current = runtime;
-  runtime = null;
 
   for (const off of current.unsubscribers) {
     try {
@@ -148,4 +102,145 @@ export async function onUnload(): Promise<void> {
   current.styles.remove();
 
   console.debug('GemCity for Noteriv unloaded.');
+}
+
+export function onLoad(api: PluginAPI): Promise<void> {
+  const host = getGlobalLifecycleHost();
+  const myGen = ++host.generation;
+
+  const task = host.chain.then(async () => {
+    if (myGen !== host.generation) return;
+
+    // Tear down any previous instance (including across Noteriv's Function() re-evals)
+    if (host.unloadActive) {
+      const prevUnload = host.unloadActive;
+      host.unloadActive = null;
+      try {
+        await prevUnload();
+      } catch (error: unknown) {
+        console.error('GemCity: error unloading previous instance:', error);
+      }
+    } else if (runtime) {
+      await teardownRuntime(runtime);
+    }
+
+    if (myGen !== host.generation) return;
+
+    const styles = new StyleManager();
+    styles.inject(stylesCss);
+
+    const events = new EventBus();
+    const vault = new VaultAdapter(api);
+    const settings = new SettingsStore(vault, events);
+    const modules = new ModuleManager();
+    const contextMenu = new EditorContextMenuManager(api);
+
+    modules.register(new GemAudioPlayerModule());
+    modules.register(new GemTtsModule());
+    modules.register(new GemAiModule());
+
+    const ctx = new PluginContext(api, vault, settings, events, modules, contextMenu);
+    modules.attachContext(ctx);
+    contextMenu.start();
+
+    const active: ActiveRuntime = { ctx, styles, unsubscribers: [] };
+    runtime = active;
+    const unloadThis = async () => {
+      if (host.unloadActive === unloadThis) {
+        host.unloadActive = null;
+      }
+      await teardownRuntime(active);
+    };
+    host.unloadActive = unloadThis;
+
+    // Playback controls in right-click menu whenever audio (GemPlayer or GemTTS) is playing
+    contextMenu.registerProvider('playback', () => {
+      const playing = ctx.activePlayback;
+      if (!playing) return [];
+      return [
+        {
+          id: 'playback-toggle',
+          label: playing.isPlaying() ? '⏸ GemCity: Pause audio' : '▶ GemCity: Resume audio',
+          onClick: () => {
+            if (playing.isPlaying()) playing.pause();
+            else playing.resume();
+          },
+        },
+        {
+          id: 'playback-stop',
+          label: '■ GemCity: Stop audio',
+          onClick: () => playing.stop(),
+        },
+      ];
+    });
+
+    try {
+      await settings.load();
+    } catch (error: unknown) {
+      console.error('GemCity: failed to load settings, using defaults:', error);
+      ctx.notify(`GemCity: Could not read saved settings (${getErrorMessage(error)})`, 5000);
+    }
+
+    if (myGen !== host.generation) {
+      await unloadThis();
+      return;
+    }
+
+    // Ensure default GemCity vault folder structure exists (Chats, Audio, Prompts)
+    const s = settings.get();
+    await vault.ensureFolders([s.chatSaveFolder, s.audioSaveFolder, s.promptSaveFolder]);
+
+    if (myGen !== host.generation) {
+      await unloadThis();
+      return;
+    }
+
+    // Register Settings Tab
+    api.ui.addSettingsTab({
+      id: SETTINGS_TAB_ID,
+      name: 'GemCity',
+      render: (container) => renderSettingsTab(container, ctx),
+    });
+
+    // Load enabled modules
+    await modules.loadEnabled();
+
+    if (myGen !== host.generation) {
+      await unloadThis();
+      return;
+    }
+
+    // Status bar synced with module toggles & playback state
+    updateStatusBar(ctx);
+    active.unsubscribers.push(
+      events.on('module-toggled', () => updateStatusBar(ctx)),
+      events.on('playback-changed', () => updateStatusBar(ctx))
+    );
+
+    console.debug('GemCity for Noteriv loaded.');
+  });
+
+  host.chain = task.catch(() => undefined);
+  return task;
+}
+
+export function onUnload(): Promise<void> {
+  const host = getGlobalLifecycleHost();
+  host.generation++;
+
+  const task = host.chain.then(async () => {
+    if (runtime) {
+      const current = runtime;
+      runtime = null;
+      host.unloadActive = null;
+      await teardownRuntime(current);
+    } else if (host.unloadActive) {
+      const prevUnload = host.unloadActive;
+      host.unloadActive = null;
+      await prevUnload();
+    }
+  });
+
+  host.chain = task.catch(() => undefined);
+  return task;
 }

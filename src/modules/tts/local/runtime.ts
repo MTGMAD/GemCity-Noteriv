@@ -194,7 +194,12 @@ export class LocalWasmRuntime {
     }
 
     const ort = ortCandidate as unknown as OrtNamespace;
-    ort.env.wasm.numThreads = 1;
+    const canThread =
+      typeof crossOriginIsolated === 'boolean' &&
+      crossOriginIsolated &&
+      typeof SharedArrayBuffer !== 'undefined';
+    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 1;
+    ort.env.wasm.numThreads = canThread ? Math.max(1, Math.min(4, hw)) : 1;
     ort.env.wasm.proxy = false;
     // Do NOT set wasmBinary here: in ORT 1.20.1, setting wasmBinary skips config.locateFile!
     ort.env.wasm.wasmPaths = { mjs: mjsUrl, wasm: wasmUrl };

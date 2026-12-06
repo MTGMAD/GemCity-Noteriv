@@ -17,7 +17,7 @@ import type {
 } from '../types';
 import { openLocalVoicesModal } from './local-voices-modal';
 
-const SAMPLE_TEXT = 'Hello from GemCity for Noteriv. This is how your selected voice sounds.';
+const SAMPLE_TEXT = 'Hello! Here is how I sound.';
 
 export interface TtsSettingHelpers {
   createBanner: (text: string) => HTMLDivElement;

@@ -961,6 +961,298 @@ async function runTests() {
     await plugin.onUnload();
   });
 
+  await test('Double loadPlugin without unload cleans up stale context menu so switching to Local never exports via OpenRouter', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const calledUrls = [];
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      calledUrls.push(u);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'audio/mpeg' },
+        arrayBuffer: async () => makeFakeMp3Buffer(),
+      };
+    };
+
+    try {
+      // Saved data.json initially has OpenRouter selected (like before user switches to Local)
+      const initialSaved = JSON.stringify({
+        openRouterApiKey: 'sk-or-test-key',
+        speechProvider: 'openrouter',
+        speechUses: { answers: { provider: '', voice: '' }, files: { provider: '', voice: '' } },
+        speechLocal: { mode: 'server', serverUrl: 'http://127.0.0.1:8880/v1', serverModel: 'kokoro', voice: 'af_nicole' },
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': initialSaved,
+      });
+      api.editor.setContent('Hello world from Noteriv.');
+      state.setSelection('Hello world from Noteriv.');
+
+      // Simulate Noteriv calling loadPlugin('gemcity') TWICE via Function() without calling onUnload() in between!
+      const pluginInstance1 = loadBuiltPlugin();
+      const pluginInstance2 = loadBuiltPlugin();
+      await pluginInstance1.onLoad(api);
+      await pluginInstance2.onLoad(api);
+
+      // Now open Settings (bound to instance #2) and switch Speech provider -> Local
+      const container = document.createElement('div');
+      document.body.append(container);
+      const cleanup = state.settingsTabs.get('settings').render(container);
+      container.querySelector('.gc-tab[data-tab="tts"]').click();
+
+      const providerSelect = container.querySelector('select[aria-label="Speech provider"]');
+      assert.ok(providerSelect, 'Speech provider select should exist');
+      providerSelect.value = 'local';
+      providerSelect.dispatchEvent(new Event('change'));
+      await flush();
+
+      // Simulate right-click in editor and click "⬇ GemCity: Export to audio"
+      const editorEl = document.createElement('div');
+      editorEl.className = 'cm-editor';
+      const contentEl = document.createElement('div');
+      contentEl.className = 'cm-content';
+      editorEl.append(contentEl);
+      document.body.append(editorEl);
+
+      const ctxMenu = document.createElement('div');
+      ctxMenu.className = 'ctx-menu';
+      document.body.append(ctxMenu);
+
+      contentEl.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true }));
+      await flush();
+
+      const groups = ctxMenu.querySelectorAll('.gc-ctx-group');
+      assert.equal(groups.length, 1, 'Exactly one GemCity context menu group should be injected');
+
+      const exportBtn = ctxMenu.querySelector('[data-gc-menu-item="tts-export-selected"]');
+      assert.ok(exportBtn, 'Export to audio context menu button should exist');
+      exportBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+
+      assert.equal(
+        calledUrls.some((u) => u.includes('openrouter.ai')),
+        false,
+        `Export MUST NOT call OpenRouter when Local is selected! Called: ${calledUrls.join(', ')}`
+      );
+      assert.equal(
+        calledUrls.some((u) => u.includes('127.0.0.1:8880')),
+        true,
+        `Export must call the Local TTS endpoint! Called: ${calledUrls.join(', ')}`
+      );
+
+      if (typeof cleanup === 'function') cleanup();
+      await pluginInstance2.onUnload();
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  await test('Voice preview toolbar is docked at top above modals and shows Preparing state while synthesizing', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const origAudio = global.Audio;
+    const origCreateObjectURL = global.URL.createObjectURL;
+    const origRevokeObjectURL = global.URL.revokeObjectURL;
+
+    let resolveFetch;
+    global.fetch = () =>
+      new Promise((resolve) => {
+        resolveFetch = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'audio/mpeg' },
+            arrayBuffer: async () => makeFakeMp3Buffer(),
+          });
+      });
+
+    global.URL.createObjectURL = () => 'blob:mock-preview';
+    global.URL.revokeObjectURL = () => {};
+    global.Audio = class MockAudio {
+      play() {
+        setTimeout(() => this.onended?.(), 20);
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+
+    try {
+      const saved = JSON.stringify({
+        openAiApiKey: 'sk-test-key',
+        speechProvider: 'openai',
+        ttsVoice: 'alloy',
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': saved,
+      });
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      // Verify injected CSS docks .gc-audio-toolbar at the top above modals
+      const styleText = document.getElementById('gemcity-noteriv-styles')?.textContent || '';
+      const toolbarCssMatch = /\.gc-audio-toolbar\s*\{[^}]*\}/.exec(styleText);
+      assert.ok(toolbarCssMatch, '.gc-audio-toolbar CSS rule should exist');
+      assert.ok(toolbarCssMatch[0].includes('top: 12px'), 'Audio toolbar should be positioned at top');
+      assert.equal(toolbarCssMatch[0].includes('bottom: 34px'), false, 'Audio toolbar should not be anchored at bottom');
+
+      // Click ▶ Test in Settings and verify immediate Preparing feedback in the top toolbar
+      const container = document.createElement('div');
+      document.body.append(container);
+      const cleanup = state.settingsTabs.get('settings').render(container);
+      container.querySelector('.gc-tab[data-tab="tts"]').click();
+
+      const testBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent.includes('Test')
+      );
+      assert.ok(testBtn, 'Voice test button should exist');
+      testBtn.click();
+      await flush();
+
+      const toolbar = document.getElementById('gemcity-audio-toolbar');
+      assert.ok(toolbar && !toolbar.classList.contains('is-hidden'), 'Top toolbar should appear immediately on Test');
+      assert.ok(
+        toolbar.textContent.includes('Preparing Voice test'),
+        `Toolbar should show Preparing status while synthesizing (got: ${toolbar.textContent})`
+      );
+
+      resolveFetch();
+      await new Promise((r) => setTimeout(r, 80));
+
+      if (typeof cleanup === 'function') cleanup();
+      await plugin.onUnload();
+    } finally {
+      global.fetch = origFetch;
+      global.Audio = origAudio;
+      global.URL.createObjectURL = origCreateObjectURL;
+      global.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  await test('Local voice modal Preview caches repeated clicks so second preview skips ONNX synthesis', async () => {
+    setupDom();
+    const origFetch = global.fetch;
+    const origAudio = global.Audio;
+    const origCreateObjectURL = global.URL.createObjectURL;
+    const origRevokeObjectURL = global.URL.revokeObjectURL;
+
+    let sessionRuns = 0;
+    global.__gcCountPreviewRun = () => {
+      sessionRuns++;
+    };
+
+    const fakeOrtJs = `
+      var ort = {
+        env: { wasm: {} },
+        Tensor: function(type, data, dims) { this.type = type; this.data = data; this.dims = dims; },
+        InferenceSession: {
+          create: async function(_buf, opts) {
+            if (opts && opts.graphOptimizationLevel !== 'extended') {
+              throw new Error('Expected extended graphOptimizationLevel, got ' + opts.graphOptimizationLevel);
+            }
+            return {
+              run: async function() {
+                if (typeof globalThis.__gcCountPreviewRun === 'function') globalThis.__gcCountPreviewRun();
+                return { waveform: { data: new Float32Array(1200) } };
+              },
+              release: async function() {}
+            };
+          }
+        }
+      };
+    `;
+    const fakePhonemizeJs = `
+      function createPiperPhonemize(opts) {
+        return Promise.resolve({
+          callMain: function(args) {
+            var idx = args.indexOf('--input');
+            var arr = idx >= 0 ? JSON.parse(args[idx + 1]) : [{ text: 'hi' }];
+            for (var i = 0; i < arr.length; i++) {
+              opts.print(JSON.stringify({ phonemes: ['h', 'a'], phoneme_ids: [1, 2, 3] }));
+            }
+          }
+        });
+      }
+    `;
+    const fakeTokenizer = JSON.stringify({ model: { vocab: { h: 1, a: 2, ' ': 3 } } });
+    const fakeStyleVec = new Float32Array(510 * 256).buffer;
+    const toBuf = (str) => new TextEncoder().encode(str).buffer;
+
+    global.URL.createObjectURL = () => 'blob:mock-local-preview';
+    global.URL.revokeObjectURL = () => {};
+    global.Audio = class MockAudio {
+      play() {
+        setTimeout(() => this.onended?.(), 10);
+        return Promise.resolve();
+      }
+      pause() {}
+    };
+    global.fetch = async (url) => {
+      const u = String(url);
+      let buf = new Uint8Array([1, 2, 3, 4]).buffer;
+      if (u.endsWith('ort.wasm.min.js')) buf = toBuf(fakeOrtJs);
+      else if (u.endsWith('piper_phonemize.js')) buf = toBuf(fakePhonemizeJs);
+      else if (u.endsWith('tokenizer.json')) buf = toBuf(fakeTokenizer);
+      else if (u.endsWith('.bin')) buf = fakeStyleVec;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === 'content-length' ? String(buf.byteLength) : 'application/octet-stream') },
+        arrayBuffer: async () => buf,
+      };
+    };
+
+    try {
+      const saved = JSON.stringify({
+        speechProvider: 'local',
+        speechLocal: { mode: 'kokoro', voice: 'af_heart', kokoroQuality: 'q8' },
+      });
+      const { api, state } = createMockNoterivApi({
+        '.noteriv/plugins/gemcity/data.json': saved,
+      });
+      const plugin = loadBuiltPlugin();
+      await plugin.onLoad(api);
+
+      const container = document.createElement('div');
+      document.body.append(container);
+      const cleanup = state.settingsTabs.get('settings').render(container);
+      container.querySelector('.gc-tab[data-tab="tts"]').click();
+      Array.from(container.querySelectorAll('button'))
+        .find((b) => b.textContent.includes('Manage & install voices'))
+        .click();
+
+      const modal = document.querySelector('.gc-modal');
+      Array.from(modal.querySelectorAll('.gc-local-voice-row button'))
+        .find((b) => b.textContent === 'Install')
+        .click();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const previewBtn = Array.from(modal.querySelectorAll('.gc-local-voice-row button')).find(
+        (b) => b.textContent.includes('Preview')
+      );
+      assert.ok(previewBtn, 'Preview button should appear after installing Kokoro voice');
+
+      previewBtn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(sessionRuns, 1, 'First preview should run ONNX once');
+
+      previewBtn.click();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(sessionRuns, 1, 'Second preview of same voice should play instantly from cache');
+
+      if (typeof cleanup === 'function') cleanup();
+      await plugin.onUnload();
+    } finally {
+      delete global.__gcCountPreviewRun;
+      global.fetch = origFetch;
+      global.Audio = origAudio;
+      global.URL.createObjectURL = origCreateObjectURL;
+      global.URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
   const failed = results.filter((r) => !r.ok).length;
   process.exit(failed > 0 ? 1 : 0);
 }

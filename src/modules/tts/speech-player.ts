@@ -24,6 +24,7 @@ interface CacheEntry {
 
 export interface SpeechStateSnapshot {
   active: boolean;
+  loading: boolean;
   paused: boolean;
   use: SpeechUse;
   label: string;
@@ -51,6 +52,7 @@ export class SpeechPlayer {
   private activeUtterance: SpeechSynthesisUtterance | null = null;
   private endCurrent: (() => void) | null = null;
   private active = false;
+  private loading = false;
   private paused = false;
   private usingBrowserSpeech = false;
 
@@ -99,6 +101,7 @@ export class SpeechPlayer {
   getState(): SpeechStateSnapshot {
     return {
       active: this.active,
+      loading: this.loading,
       paused: this.paused,
       use: this.currentUse,
       label: this.currentLabel,
@@ -151,6 +154,7 @@ export class SpeechPlayer {
     const finish = () => {
       if (!isCurrent()) return;
       this.active = false;
+      this.loading = false;
       this.paused = false;
       this.usingBrowserSpeech = false;
       this.currentChunkText = '';
@@ -178,6 +182,7 @@ export class SpeechPlayer {
     const abort = new AbortController();
     this.abort = abort;
     this.active = true;
+    this.loading = !speaker.provider.isBrowserNative;
     this.paused = false;
     this.usingBrowserSpeech = Boolean(speaker.provider.isBrowserNative);
     this.currentUse = use;
@@ -220,9 +225,14 @@ export class SpeechPlayer {
 
         for (let i = 0; i < chunks.length; i++) {
           for (let j = i; j <= i + CHUNKS_AHEAD && j < chunks.length; j++) void load(j);
+          if (!this.loading) {
+            this.loading = true;
+            this.emitState();
+          }
           const audio = await load(i);
           if (!isCurrent()) return;
           loading.delete(i);
+          this.loading = false;
           this.currentChunkIndex = i;
           this.currentChunkText = chunks[i];
           options.onChunkStart?.(i, chunks[i]);
@@ -406,6 +416,7 @@ export class SpeechPlayer {
     this.session++;
     const wasActive = this.active;
     this.active = false;
+    this.loading = false;
     this.paused = false;
     this.abort?.abort();
     this.abort = null;
